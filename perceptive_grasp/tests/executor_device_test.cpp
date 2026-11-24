@@ -27,6 +27,7 @@ struct State {
     int arm_writes = 0;
     int gripper_writes = 0;
     int torque_writes = 0;
+    int enable_calls = 0;
     int holds = 0;
     bool frozen = false;
     bool stale = false;
@@ -60,6 +61,7 @@ public:
     }
     // Confirmed, counted and idempotent, like the shipped drivers which return early.
     void Enable() override {
+        ++state_->enable_calls;
         if (state_->arm.enabled) return;
         ++state_->torque_writes;
         state_->arm.enabled = true;
@@ -96,6 +98,7 @@ public:
         return state_->gripper;
     }
     void Enable() override {
+        ++state_->enable_calls;
         if (state_->gripper.enabled.value_or(false)) return;
         ++state_->torque_writes;
         state_->gripper.enabled = true;
@@ -200,7 +203,7 @@ void EnableWithoutConnectionOrInPositionModeIsRefused() {
     assert(device->Failed());
 }
 
-void FollowAndHold() {
+void AlreadyEnabledDeviceCanMoveWithoutEnable() {
     Fixture fixture;
     auto device = fixture.Device();
     device->Connect();
@@ -218,7 +221,7 @@ void FollowAndHold() {
     assert(device->Hold());
     assert(fixture.state->arm_writes == arm_writes);
     assert(fixture.state->gripper_writes == hand_writes);
-    assert(fixture.state->torque_writes == 0);
+    assert(fixture.state->torque_writes == 0 && fixture.state->enable_calls == 0);
 }
 
 void ReadFailure(bool stale, bool active) {
@@ -368,7 +371,7 @@ int main() {
     ConnectionAndOwnership();
     EnableTakesTorqueOnce();
     EnableWithoutConnectionOrInPositionModeIsRefused();
-    FollowAndHold();
+    AlreadyEnabledDeviceCanMoveWithoutEnable();
     ReadFailure(false, false);
     ReadFailure(true, false);
     ReadFailure(false, true);

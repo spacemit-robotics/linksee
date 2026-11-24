@@ -127,6 +127,8 @@ mm -- -C "$SROBOTIS_ROOT/application/ros2/linksee/perceptive_grasp/cmake/vision-
 ```bash
 cd ~/spacemit_robot/components/control/manipulation
 mm --with-deps \
+  -DMANIPULATION_ENABLE_KINEMATICS_EIGEN=ON \
+  -DMANIPULATION_ENABLE_KINEMATICS_PINOCCHIO=OFF \
   -DMANIPULATION_ENABLE_MUJOCO=ON \
   -DMANIPULATION_ENABLE_SIMULATION_RENDERER=ON
 ```

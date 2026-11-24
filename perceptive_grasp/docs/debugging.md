@@ -183,8 +183,7 @@ python3 scripts/check_runtime_env.py \
 
 ### 5.1 连接、使能与报错含义
 
-管线启动时连接设备，随后**默认给机械臂和夹爪上扭矩**，所以直接运行不需要先手动使能。用
-`--no-enable` 或 `--plan-only` 可关闭，此时只连接、只读状态。
+管线启动时连接设备，随后**默认给机械臂和夹爪上扭矩**。`--no-enable` 只跳过启动使能，已经使能的设备仍可执行动作。只检查感知和路径时用 `--plan-only`，它也会禁用底盘运动。
 
 ```bash
 manipulation inspect       # 只读；看 enabled / fault / latched
@@ -197,7 +196,7 @@ manipulation inspect       # 只读；看 enabled / fault / latched
 
 | 报错 | 含义 | 下一步 |
 | --- | --- | --- |
-| `arm is not enabled; run ...` | 本次没有使能（用了 `--no-enable`，或使能被驱动拒绝） | 去掉 `--no-enable` 重跑；或先 `manipulation enable <plan>` |
+| `arm is not enabled; run ...` | 设备未反馈已使能 | 使用 `manipulation inspect` 检查状态；需要运动时按现场规程确认并使能设备 |
 | `grasp device latched ... rerun the command` | 本进程内已因更早的错误锁存，后续调用全被拒 | 看**第一条**失败的 detail；重跑命令即干净重连，无需重启或重插 |
 | `cannot open <port>: serial port does not exist` | 配置的串口不存在 | `ls -l /dev/serial/by-id/`，把完整路径写进 `device.yaml` |
 
@@ -208,7 +207,7 @@ manipulation inspect       # 只读；看 enabled / fault / latched
 同机接多个 USB 串口时，`/dev/ttyACM0` 和 `ttyACM1` 谁是谁由枚举顺序决定，**每次插拔都可能
 互换**。配置写死 `ttyACM0` 的话，某天就会指向别的设备：
 
-```
+```text
 [Feetech] Read paras failed! ID: 1, Addr: 0
 read SO101 motor 1 failed: no reply on /dev/ttyACM0 — ...
 ```

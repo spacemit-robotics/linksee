@@ -28,6 +28,15 @@ def main():
     parser.add_argument("--config", action="append", required=True)
     args = parser.parse_args()
 
+    help_result = subprocess.run(
+        [args.binary, "--help"], check=True, capture_output=True, text=True
+    )
+    if (
+        "--no-enable       Skip startup enable" not in help_result.stdout
+        or "For no motion use --plan-only." not in help_result.stdout
+    ):
+        raise RuntimeError("--help must distinguish skipping enable from preventing motion")
+
     for config in args.config:
         result = run(args.binary, config)
         if result.returncode != 0 or "[Config] valid" not in result.stdout:

@@ -192,16 +192,16 @@ source ~/spacemit_robot/build/envsetup.sh
   --target banana
 ```
 
-不需要自动使能时（例如只做只读检查，或现场规定必须人工使能），加 `--no-enable`：
+只检查感知与路径时使用 `--plan-only`，该模式跳过使能，也不会发送机械臂、夹爪或底盘运动命令：
 
 ```bash
 "$PREFIX/bin/perceptive_grasp" \
   --config config/grasp_pipeline.yaml \
-  --no-enable --plan-only
+  --target banana \
+  --plan-only
 ```
 
-`--no-enable` 下只连接、只读状态；机械臂未使能时第一个运动阶段会失败并提示如何使能。
-也可以手工执行 `manipulation enable --plan config/devices/linksee_so101.yaml`。
+现场要求先手动使能机械臂和夹爪时，可在抓取命令中加 `--no-enable`。该参数只跳过启动使能。设备已经使能时，机械臂、夹爪和底盘仍可按任务移动。
 
 连续抓取：
 

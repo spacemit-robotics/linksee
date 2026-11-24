@@ -77,7 +77,7 @@ class QuietLogRunnerTest(unittest.TestCase):
         self.assertTrue(MODULE.should_keep_line(
             "Failed to start ./perceptive_grasp_core: permission denied\n"))
         self.assertTrue(MODULE.should_keep_line(
-            "Mode: torque untouched (arm stays as found)\n"))
+            "Mode: startup torque enable skipped (motion still allowed unless plan-only)\n"))
         self.assertTrue(MODULE.should_keep_line(
             "Mode: plan-only (no motion commands)\n"))
 

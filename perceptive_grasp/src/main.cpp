@@ -185,7 +185,8 @@ static void PrintUsage(const char* prog) {
                 << "  --loop            Auto-loop; Ctrl+C returns home and exits\n"
                 << "  --step            Step mode: pause before each stage\n"
                 << "  --plan-only       Validate perception and arm path without motion\n"
-                << "  --no-enable       Connect the arm read-only instead of enabling it\n"
+                << "  --no-enable       Skip startup enable; motion is allowed."
+                    " For no motion use --plan-only.\n"
                 << "  --validate-config Validate configuration without initializing hardware\n"
                 << "  --remote-host <host>  Override remote_mujoco server host\n"
                 << "  --remote-port <port>  Override remote_mujoco server port\n"
@@ -1289,7 +1290,10 @@ int main(int argc, char* argv[]) {
     }
     if (step_mode) std::cout << "Mode: step (pause before each stage)" << std::endl;
     if (plan_only) std::cout << "Mode: plan-only (no motion commands)" << std::endl;
-    if (no_enable) std::cout << "Mode: torque untouched (arm stays as found)" << std::endl;
+    if (no_enable) {
+        std::cout << "Mode: startup torque enable skipped "
+            "(motion still allowed unless plan-only)\n";
+    }
     std::cout << std::endl;
 
     // 加载配置
