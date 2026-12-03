@@ -233,6 +233,7 @@ class GraspDepthSourceTest(unittest.TestCase):
             "bool GraspPipeline::BuildMaskTopGrasp",
         )
         self.assertIn("kMaximumTopForegroundLeadMm = 100.0f", build)
+        self.assertIn("if (config_.top_support_plane_occlusion_recovery", build)
         self.assertIn(
             "support_depth_mm - static_cast<float>(depth_mm)", build)
         self.assertIn("support_plane_occlusion_recovery", build)
@@ -268,6 +269,7 @@ class GraspDepthSourceTest(unittest.TestCase):
         )
         self.assertIn("RetryTransientTopPlanning(error)", top_planning)
         self.assertIn("kMaxGeometryAttempts", retry)
+        self.assertIn("geometry_retry_count_ == kGeometryRefreshAttempt", retry)
         self.assertNotIn("config_.auto_loop", retry)
         self.assertIn("PipelineState::DETECTING", retry)
         self.assertIn('"top-grasp depth recovery"', retry)

@@ -7,6 +7,7 @@
     */
 
 #include "grasp_pipeline.h"
+#include "camera_view.h"
 #include "grasp_depth.h"
 #include "pipeline_debug_writer.h"
 #include "voice_command_parser.h"
@@ -43,6 +44,18 @@
 namespace perceptive_grasp {
 
 namespace {
+
+CameraViewOverlay DetectionOverlay(const DetectionTarget& target) {
+    CameraViewOverlay overlay;
+    if (std::isfinite(target.x1) && std::isfinite(target.y1) &&
+        std::isfinite(target.x2) && std::isfinite(target.y2) &&
+        target.x1 < target.x2 && target.y1 < target.y2) {
+        overlay.box = cv::Rect(cv::Point(cvRound(target.x1), cvRound(target.y1)),
+                                cv::Point(cvRound(target.x2), cvRound(target.y2)));
+    }
+    overlay.label = target.label_name;
+    return overlay;
+}
 
 constexpr int kMaxGeometryAttempts = 12;
 constexpr int kGeometryRefreshAttempt = 6;
@@ -296,12 +309,35 @@ std::int64_t ProcessCpuMillis() {
         static_cast<std::int64_t>(value.tv_nsec) / 1000000;
 }
 
+struct InitLog {
+    std::chrono::steady_clock::time_point start;
+    bool verbose;
+
+    void success(const char* module, std::chrono::steady_clock::time_point started_at,
+                std::int64_t started_cpu_ms) const {
+        if (!verbose) return;
+        const auto elapsed = std::chrono::steady_clock::now() - started_at;
+        std::cout << "[Init] END module=" << module
+                    << " elapsed_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()
+                    << " cpu_ms=" << ProcessCpuMillis() - started_cpu_ms
+                    << " result=SUCCESS" << std::endl;
+    }
+
+    void failure(const char* module) const {
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        std::cerr << "[Init] END module=" << module << " result=FAILED" << std::endl;
+        std::cerr << "[Init] SUMMARY result=FAILED elapsed_ms="
+                    << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << std::endl;
+    }
+};
+
 }  // namespace
 
 GraspPipeline::GraspPipeline(const PipelineConfig& config) : config_(config) {}
 
 GraspPipeline::~GraspPipeline() {
     Stop();
+    ClearAction();
 
     // LAS2 and VisionService both own inference runtime resources. Stop the
     // camera workers before destroying the detector to avoid cross-runtime
@@ -320,53 +356,28 @@ GraspPipeline::~GraspPipeline() {
 
 bool GraspPipeline::Init() {
     const auto pipeline_start = std::chrono::steady_clock::now();
-    const auto log_init_time = [this](const char* module,
-                                    const auto& started_at,
-                                    std::int64_t started_cpu_ms) {
-        if (!config_.performance_log_enabled) return;
-        const auto elapsed_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - started_at)
-                .count();
-        std::cout << "[Init] END module=" << module
-                << " elapsed_ms=" << elapsed_ms
-                << " cpu_ms=" << ProcessCpuMillis() - started_cpu_ms
-                << " result=SUCCESS" << std::endl;
-    };
-    const auto log_init_failure = [&pipeline_start](const char* module) {
-        const auto elapsed_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - pipeline_start)
-                .count();
-        std::cerr << "[Init] END module=" << module
-                << " result=FAILED" << std::endl;
-        std::cerr << "[Init] SUMMARY result=FAILED"
-                << " elapsed_ms=" << elapsed_ms << std::endl;
-    };
-
+    const InitLog log{pipeline_start, config_.performance_log_enabled};
     std::cout << "\n[Init] START pipeline" << std::endl;
 
     // 初始化立体相机
     std::cout << "[Init] START module=camera" << std::endl;
     const auto camera_start = std::chrono::steady_clock::now();
     const auto camera_cpu_start = ProcessCpuMillis();
-    bool executor_initialized = false;
     if (config_.camera.type == "mujoco") {
 #ifdef HAVE_MUJOCO_EXECUTOR
         if (config_.executor.manip_driver != "mujoco_ur5e") {
             std::cerr << "[Pipeline] local simulation camera requires manipulator.driver=mujoco_ur5e"
                     << std::endl;
-            log_init_failure("camera");
+            log.failure("camera");
             return false;
         }
         auto simulation = std::make_unique<MujocoGraspExecutor>(config_.executor);
         if (!simulation->Init()) {
-            log_init_failure("executor");
+            log.failure("executor");
             return false;
         }
         camera_ = CreateManipulationMujocoCamera(simulation->SimulationRuntime(), config_.camera);
         executor_ = std::move(simulation);
-        executor_initialized = true;
 #else
         camera_ = CreateStereoCamera(config_.camera);
 #endif
@@ -376,16 +387,16 @@ bool GraspPipeline::Init() {
     if (!camera_) {
         std::cerr << "[Pipeline] Failed to create stereo camera backend: "
                     << config_.camera.type << std::endl;
-        log_init_failure("camera");
+        log.failure("camera");
         return false;
     }
     if (!camera_->Init()) {
         std::cerr << "[Pipeline] Failed to init stereo camera backend: "
                     << config_.camera.type << std::endl;
-        log_init_failure("camera");
+        log.failure("camera");
         return false;
     }
-    log_init_time("camera", camera_start, camera_cpu_start);
+    log.success("camera", camera_start, camera_cpu_start);
 
     // LAS2 lazily prepares its inference graph on the first GetFrames call.
     // Finish that work before creating VisionService so the two ONNX Runtime
@@ -396,11 +407,18 @@ bool GraspPipeline::Init() {
     cv::Mat warmup_color, warmup_depth;
     if (!camera_->GetFrames(warmup_color, warmup_depth)) {
         std::cerr << "[Pipeline] Failed to warm up stereo camera" << std::endl;
-        log_init_failure("camera_warmup");
+        log.failure("camera_warmup");
         return false;
     }
-    log_init_time("camera_warmup", camera_warmup_start,
+    log.success("camera_warmup", camera_warmup_start,
                 camera_warmup_cpu_start);
+    if (!config_.camera_view_directory.empty()) {
+        camera_view_ = std::make_unique<CameraView>(config_.camera_view_directory);
+        camera_view_->PublishLive(warmup_color, warmup_depth, "CAMERA");
+    }
+    if (config_.camera_preview_only && config_.camera_preview_target.empty()) {
+        return camera_view_ != nullptr;
+    }
 
     // 初始化目标检测器
     std::cout << "[Init] START module=detector" << std::endl;
@@ -413,10 +431,10 @@ bool GraspPipeline::Init() {
 #endif
     if (!detector_->Init()) {
         std::cerr << "[Pipeline] Failed to init detector" << std::endl;
-        log_init_failure("detector");
+        log.failure("detector");
         return false;
     }
-    log_init_time("detector", detector_start, detector_cpu_start);
+    log.success("detector", detector_start, detector_cpu_start);
 
     // Pay the detector's first-inference cost during startup. The warmup frame
     // is discarded; LAS2 will select the newest prepared frame on the next
@@ -427,13 +445,66 @@ bool GraspPipeline::Init() {
     std::vector<DetectionTarget> warmup_targets;
     if (!detector_->Detect(warmup_color, warmup_targets)) {
         std::cerr << "[Pipeline] Failed to warm up detector" << std::endl;
-        log_init_failure("detector_warmup");
+        log.failure("detector_warmup");
         return false;
     }
-    log_init_time("detector_warmup", detector_warmup_start,
+    log.success("detector_warmup", detector_warmup_start,
                 detector_warmup_cpu_start);
     std::cout << "[Init] Stereo camera and detector warmup complete"
             << std::endl;
+    if (config_.camera_preview_only) return camera_view_ != nullptr;
+    if (config_.console_standby) return camera_view_ != nullptr;
+    return InitControl(pipeline_start, camera_cpu_start);
+}
+
+// Transfer only the expensive perception resources. Destruction of the old
+// pipeline joins the image writer and releases all control hardware before
+// the console acknowledges completion. No plan, feedback or fault is reused.
+std::unique_ptr<GraspPipeline> GraspPipeline::TakeConsolePreview(const PipelineConfig& standby) {
+    if (!standby.console_standby || !config_.console_task || !config_.executor.fast_cycle ||
+        config_.camera.type != "realsense" || state_.load() != PipelineState::DONE ||
+        action_.active || shutdown_requested_.load() || graceful_shutdown_requested_.load() ||
+        !camera_ || !detector_ || !camera_view_ ||
+        (mobile_base_ && mobile_base_->HasUnconfirmedStop())) return nullptr;
+    auto preview = std::make_unique<GraspPipeline>(standby);
+    preview->camera_view_ = std::make_unique<CameraView>(standby.camera_view_directory);
+    preview->camera_ = std::move(camera_);
+    preview->detector_ = std::move(detector_);
+    preview->callback_ = std::move(callback_);
+    return preview;
+}
+
+bool GraspPipeline::StartConsoleTask(const PipelineConfig& task) {
+    if (!config_.console_standby || !task.console_task || task.console_standby ||
+        task.camera.type != config_.camera.type || task.executor.manip_driver != "so101" ||
+        !task.executor.fast_cycle || !camera_ || !detector_ || executor_) return false;
+    const auto start = std::chrono::steady_clock::now();
+    const auto cpu = ProcessCpuMillis();
+    config_ = task;
+    if (!FlushCameraAfterMotion("console task start")) return false;
+    return InitControl(start, cpu);
+}
+
+bool GraspPipeline::InitControl(std::chrono::steady_clock::time_point pipeline_start,
+                                std::int64_t camera_cpu_start) {
+    const InitLog log{pipeline_start, config_.performance_log_enabled};
+    const bool executor_initialized = executor_ != nullptr;
+    if (config_.pitch_calibration) {
+        std::cout << "[Init] START module=camera_pitch" << std::endl;
+        const auto& calibration = *config_.pitch_calibration;
+        try {
+            CameraPitchReader reader(calibration);
+            const int ticks = reader.StationaryTicks();
+            std::cout << "[Init] END module=camera_pitch result=SUCCESS ticks="
+                        << ticks << std::endl;
+        } catch (const std::exception& error) {
+            std::cerr << "[Init] Camera pitch feedback check failed on "
+                        << calibration.port << " (ID " << calibration.servo_id
+                        << "): " << error.what() << std::endl;
+            log.failure("camera_pitch");
+            return false;
+        }
+    }
 
     // 初始化抓取规划器
     planner_ = std::make_unique<GraspPlanner>(config_.planner);
@@ -453,7 +524,7 @@ bool GraspPipeline::Init() {
 #else
         std::cerr << "[Pipeline] manipulator.driver=remote_mujoco requires "
                 << "-DENABLE_REMOTE_MUJOCO=ON" << std::endl;
-        log_init_failure("executor");
+        log.failure("executor");
         return false;
 #endif
     } else if (config_.executor.manip_driver == "mujoco_ur5e") {
@@ -463,7 +534,7 @@ bool GraspPipeline::Init() {
         std::cerr << "[Pipeline] manipulator.driver="
                 << config_.executor.manip_driver
                 << " requires -DENABLE_MUJOCO_EXECUTOR=ON" << std::endl;
-        log_init_failure("executor");
+        log.failure("executor");
         return false;
 #endif
     } else {
@@ -474,22 +545,35 @@ bool GraspPipeline::Init() {
 #endif
     }
     if (!executor_initialized && !executor_->Init()) {
-        std::cerr << "[Pipeline] Failed to init executor" << std::endl;
-        log_init_failure("executor");
+        const auto detail = executor_->GetDiagnostics().last_detail;
+        std::cerr << "[Pipeline] Failed to init executor";
+        if (!detail.empty()) std::cerr << ": " << detail;
+        std::cerr << std::endl;
+        log.failure("executor");
         return false;
     }
-    log_init_time("executor", executor_start, executor_cpu_start);
+    log.success("executor", executor_start, executor_cpu_start);
 
     const auto mobile_base_start = std::chrono::steady_clock::now();
     const auto mobile_base_cpu_start = ProcessCpuMillis();
     std::cout << "[Init] START module=mobile_base" << std::endl;
+    if (config_.mobile_pickup.enabled && config_.mobile_base.enabled && !config_.plan_only &&
+        config_.mobile_pickup.approach_mode == PickupApproachMode::Scan) {
+        try {
+            pickup_scan_guard_ = std::make_unique<PickupScanGuard>(config_.mobile_pickup);
+        } catch (const std::exception& error) {
+            std::cerr << "[Pipeline] Cannot initialize forward scan: " << error.what() << std::endl;
+            log.failure("mobile_base");
+            return false;
+        }
+    }
     mobile_base_ = std::make_unique<MobileBaseController>(config_.mobile_base);
     if (!mobile_base_->Init()) {
         std::cerr << "[Pipeline] Failed to init mobile base" << std::endl;
-        log_init_failure("mobile_base");
+        log.failure("mobile_base");
         return false;
     }
-    log_init_time("mobile_base", mobile_base_start, mobile_base_cpu_start);
+    log.success("mobile_base", mobile_base_start, mobile_base_cpu_start);
 
     initialization_elapsed_ms_ =
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -646,6 +730,7 @@ bool GraspPipeline::TriggerVoiceCommand(const std::string& command_text) {
                 command_text,
             });
         }
+        pickup_motion_cancelled_.store(true);
         cancel_requested_.store(true);
         std::cout << "[Voice] Cancel command queued" << std::endl;
         return true;
@@ -757,6 +842,7 @@ bool GraspPipeline::TriggerVoiceCommand(const std::string& command_text) {
 }
 
 void GraspPipeline::Stop() {
+    pickup_motion_cancelled_.store(true);
     cancel_requested_.store(true);
     {
         std::lock_guard<std::mutex> lock(voice_queue_mutex_);
@@ -783,6 +869,7 @@ void GraspPipeline::RequestGracefulShutdown() {
             voice_queue_.pop();
         }
     }
+    pickup_motion_cancelled_.store(true);
     cancel_requested_.store(true);
     if (config_.plan_only) {
         std::cout << "[Pipeline] Graceful shutdown requested; exiting "
@@ -1036,6 +1123,14 @@ void GraspPipeline::SaveGraspDebug(float grasp_px, float grasp_py,
                                     uint16_t depth_mm,
                                     const float cam_point[3],
                                     const float base_point[3]) {
+    if (camera_view_ && std::isfinite(grasp_px) && std::isfinite(grasp_py)) {
+        auto overlay = section_view_.geometry.empty()
+            ? DetectionOverlay(current_target_) : section_view_;
+        overlay.grasp_pixel = cv::Point(cvRound(grasp_px), cvRound(grasp_py));
+        const std::string summary = std::string(GraspStrategyName(grasp_strategy_)) +
+            "  /  " + std::to_string(depth_mm) + " mm";
+        camera_view_->PublishPlan(current_color_, current_depth_, summary, std::move(overlay));
+    }
     if (!config_.save_debug_data) return;
 
     PipelinePlanDebugData data;
@@ -1151,15 +1246,57 @@ bool GraspPipeline::WaitForConfirm(const std::string& prompt) {
     return true;
 }
 
+void GraspPipeline::PublishCameraPreview() {
+    if (!camera_view_ || !camera_view_->LiveFrameDue()) return;
+    if (action_.active && config_.step_mode) return;  // The step worker may own capture.
+    const auto state = state_.load();
+    if (state == PipelineState::DETECTING || state == PipelineState::PLANNING) return;
+    cv::Mat color, depth;
+    if (camera_->TryGetPreviewFrames(color, depth)) {
+        camera_view_->PublishLive(color, depth, PipelineStateName(state));
+    }
+}
+
+void GraspPipeline::RunCameraOnly(
+        const std::function<bool()>& shutdown_requested, const char* stage) {
+    const auto& requested = config_.camera_preview_target;
+    const std::string title = requested.empty() ? stage : "PREVIEW  /  " + requested;
+    std::vector<DetectionTarget> targets;
+    while (!shutdown_requested || !shutdown_requested()) {
+        cv::Mat color, depth;
+        if (camera_view_->LiveFrameDue() && camera_->GetFrames(color, depth)) {
+            CameraViewOverlay overlay;
+            if (!requested.empty() && detector_->Detect(color, targets)) {
+                const auto selected = SelectTargetInstance(targets, requested, {});
+                if (selected.index >= 0) overlay = DetectionOverlay(targets[selected.index]);
+            }
+            camera_view_->PublishLive(color, depth, title, std::move(overlay));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+}
+
 void GraspPipeline::Run(
         const std::function<bool()>& external_shutdown_requested) {
+    if (config_.camera_preview_only || config_.console_standby) {
+        RunCameraOnly(external_shutdown_requested, "CAMERA");
+        return;
+    }
     std::cout << "[Pipeline] Running main loop..." << std::endl;
+    const bool fast = config_.executor.fast_cycle && config_.executor.manip_driver == "so101";
     while (true) {
         if (external_shutdown_requested &&
             external_shutdown_requested()) {
             RequestGracefulShutdown();
         }
-        SpinOnce(0.05f);
+        const auto previous = state_.load();
+        SpinOnce(fast ? 0.010f : 0.050f);
+        PublishCameraPreview();
+
+        if (mobile_base_ && mobile_base_->HasUnconfirmedStop() && !action_.active) {
+            shutdown_requested_.store(true);
+            break;
+        }
 
         // 非循环/非语音常驻模式下，完成或出错即退出。
         // 语音模式需要回到 IDLE 继续等待下一条 ASR 命令。
@@ -1169,10 +1306,25 @@ void GraspPipeline::Run(
         }
         if (!config_.auto_loop && !config_.voice.enabled &&
             (s == PipelineState::DONE || s == PipelineState::ERROR)) {
+            const bool keep_camera_open = config_.plan_only || s == PipelineState::ERROR;
+            if (keep_camera_open && camera_view_ && !config_.console_task && !object_may_be_held_.load() &&
+                (!external_shutdown_requested || !external_shutdown_requested())) {
+                mobile_base_.reset();
+                // A local simulated camera shares the executor's world.
+                if (config_.camera.type != "mujoco") executor_.reset();
+                std::cout << "[Main] Camera view remains open. Press Ctrl+C to close it." << std::endl;
+                const char* stage = config_.plan_only && s == PipelineState::DONE
+                    ? "PLAN ONLY - DONE" : PipelineStateName(s);
+                RunCameraOnly(external_shutdown_requested, stage);
+            }
             break;
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        // Dispatch the next stage immediately. While an action is running,
+        // keep polling for cancellation without delaying its completion.
+        if (!fast || s == previous) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(fast ? 10 : 50));
+        }
     }
 }
 
@@ -1184,6 +1336,7 @@ void GraspPipeline::SpinOnce(float dt_s) {
         const bool graceful_shutdown =
             graceful_shutdown_requested_.load();
         const bool object_may_be_held = object_may_be_held_.load();
+        const bool pickup_positioning = InMobilePickupPositioning();
         SetState(
             PipelineState::IDLE,
             graceful_shutdown
@@ -1201,13 +1354,14 @@ void GraspPipeline::SpinOnce(float dt_s) {
                 graceful_shutdown ? "Graceful shutdown requested"
                                     : "Cancelled");
             ResetTaskState();
-            if (config_.plan_only) {
+            if (config_.plan_only || pickup_positioning) {
                 if (graceful_shutdown) {
                     shutdown_requested_.store(true);
                 }
                 SetState(
                     PipelineState::IDLE,
-                    graceful_shutdown
+                    pickup_positioning ? "Pickup positioning cancelled"
+                    : graceful_shutdown
                         ? "Plan-only shutdown complete; exiting without motion"
                         : "Plan-only task cancelled without motion");
             } else if (object_may_be_held) {
@@ -1230,6 +1384,9 @@ void GraspPipeline::SpinOnce(float dt_s) {
             break;
         case PipelineState::DETECTING:
             HandleDetecting();
+            break;
+        case PipelineState::PICKUP_POSITIONING:
+            HandlePickupPositioning();
             break;
         case PipelineState::PLANNING:
             HandlePlanning();
@@ -1271,7 +1428,11 @@ void GraspPipeline::SpinOnce(float dt_s) {
                     SetState(PipelineState::IDLE,
                             "Voice: waiting for next command");
                 } else if (config_.auto_loop) {
-                    RestartAutoLoop("failure");
+                    if (stop_without_arm_recovery_) {
+                        shutdown_requested_.store(true);
+                    } else {
+                        RestartAutoLoop("failure");
+                    }
                 }
             }
             break;
@@ -1348,7 +1509,9 @@ void GraspPipeline::HandleIdle() {
                                     std::string(GraspResultName(*result)));
             ResetTaskState();
             if (was_cancelling) {
-                if (config_.plan_only) {
+                const bool pickup_action = action_name == "pickup_move_pitch" ||
+                    action_name == "pickup_drive_forward" || action_name == "pickup_turn";
+                if (config_.plan_only || pickup_action) {
                     const bool graceful_shutdown =
                         graceful_shutdown_requested_.load();
                     if (graceful_shutdown) {
@@ -1356,7 +1519,8 @@ void GraspPipeline::HandleIdle() {
                     }
                     SetState(
                         PipelineState::IDLE,
-                        graceful_shutdown
+                        pickup_action ? "Pickup positioning cancelled"
+                        : graceful_shutdown
                             ? "Plan-only shutdown complete; exiting without "
                                 "motion"
                             : "Plan-only task cancelled without motion");
@@ -1499,13 +1663,60 @@ void GraspPipeline::HandleObserving() {
     }
 }
 
+void GraspPipeline::ResetPitchTracking() {
+    last_pitch_ticks_.reset();
+    pickup_depth_candidate_.reset();
+    target_stationary_confirmed_ = false;
+    stable_count_ = 0;
+    target_track_ = {};
+    motion_geometry_reference_valid_ = false;
+}
+
+bool GraspPipeline::CapturePlanningFrames(cv::Mat& color, cv::Mat& depth) {
+    if (!config_.pitch_calibration) return camera_->GetFrames(color, depth);
+    try {
+        CameraPitchReader reader(*config_.pitch_calibration);
+        const int before = reader.StationaryTicks();
+        const bool changed = !last_pitch_ticks_ || std::abs(*last_pitch_ticks_ - before) > 1;
+        if (changed) {
+            camera_->ResetAfterMotion();
+            constexpr int kMaxDiscardedFrames = 30;
+            const int discarded = camera_->DiscardQueuedFrames(kMaxDiscardedFrames);
+            if (discarded < 0 || discarded == kMaxDiscardedFrames) return false;
+            // Consume the backend's latest queued result before accepting a new frame.
+            cv::Mat stale_color, stale_depth;
+            if (!camera_->GetFrames(stale_color, stale_depth)) return false;
+        }
+        const auto previous = camera_->LastFrameId();
+        if (!camera_->GetFrames(color, depth) || camera_->LastFrameId() <= previous) {
+            return false;
+        }
+        const int after = reader.StationaryTicks();
+        if (std::abs(before - after) > 1) {
+            throw std::runtime_error("camera pitch changed across the RGB-D capture");
+        }
+        planner_->UpdateCameraTransform(config_.pitch_calibration->At(after));
+        if (changed) ResetPitchTracking();
+        last_pitch_ticks_ = after;
+        return true;
+    } catch (const std::exception& error) {
+        std::cerr << "[CameraPitch] Dropping frame: " << error.what() << std::endl;
+        return false;
+    }
+}
+
 void GraspPipeline::HandleDetecting() {
     const auto detection_stage_start = std::chrono::steady_clock::now();
     perception_cycle_started_at_ = detection_stage_start;
     perception_cycle_active_ = true;
     const auto detection_stage_cpu_start = ProcessCpuMillis();
     cv::Mat color, depth;
-    if (!camera_->GetFrames(color, depth)) {
+    if (!CapturePlanningFrames(color, depth)) {
+        if (config_.pitch_calibration) ResetPitchTracking();
+        if (InMobilePickupPositioning() &&
+            ++pickup_invalid_frames_ >= std::max(3, config_.target_missing_frames)) {
+            FinishPickupPositioningWithError("Camera pitch or fresh RGB-D feedback unavailable");
+        }
         std::cerr << "[Pipeline] Failed to get camera frames" << std::endl;
         return;
     }
@@ -1530,6 +1741,10 @@ void GraspPipeline::HandleDetecting() {
         }
     }
     last_candidates_ = targets;
+    if (camera_view_) {
+        camera_view_->PublishLive(color, depth, "DETECTING",
+                                    found ? DetectionOverlay(target) : CameraViewOverlay{});
+    }
 
     const auto detector_end = std::chrono::steady_clock::now();
     const auto detector_cpu_end = ProcessCpuMillis();
@@ -1561,6 +1776,7 @@ void GraspPipeline::HandleDetecting() {
     }
 
     if (!found) {
+        pickup_depth_candidate_.reset();
         target_stationary_confirmed_ = false;
         stable_count_ = 0;
         if (target_track_.valid && !association.reason.empty()) {
@@ -1568,16 +1784,18 @@ void GraspPipeline::HandleDetecting() {
                         << association.reason << std::endl;
         }
         if (!target_label_.empty()) {
-            const bool first_missing_report =
-                missing_count_ < config_.target_missing_frames;
-            missing_count_ = std::min(
-                missing_count_ + 1, config_.target_missing_frames);
+            const int frame_limit = InMobilePickupPositioning()
+                ? std::min(config_.target_missing_frames, kPickupMissingFrames)
+                : config_.target_missing_frames;
+            const bool first_missing_report = missing_count_ < frame_limit;
+            missing_count_ = std::min(missing_count_ + 1, frame_limit);
             std::cout << "[Pipeline] Target not detected: " << target_label_
                         << " (" << missing_count_ << "/"
-                        << config_.target_missing_frames << ")"
+                        << frame_limit << ")"
                         << ", candidates: " << FormatCandidates()
                         << std::endl;
-            if (missing_count_ >= config_.target_missing_frames) {
+            if (missing_count_ >= frame_limit) {
+                if (SearchNextPickupView()) return;
                 if (config_.auto_loop) {
                     if (first_missing_report) {
                         std::cout
@@ -1632,6 +1850,7 @@ void GraspPipeline::HandleDetecting() {
 
     current_color_ = color.clone();
     current_depth_ = depth.clone();
+    if (PositionForPickup()) return;
     SetState(PipelineState::PLANNING, "Target stable, planning grasp...");
 }
 
@@ -1647,6 +1866,7 @@ bool GraspPipeline::BuildMaskTopGrasp(
     const SupportPlane* fallback_support_plane,
     bool allow_global_mask_depth) {
     float offset_dir_angle = NAN;
+    GraspDepthSample depth_sample;
     if (!ComputeGraspPixel(
             current_target_, grasp_px, grasp_py,
             config_.top_grasp_point_x_ratio,
@@ -1662,7 +1882,6 @@ bool GraspPipeline::BuildMaskTopGrasp(
     const int intended_grasp_x = cx;
     const int intended_grasp_y = cy;
     constexpr int kDepthSearchRadius = 8;
-    GraspDepthSample depth_sample;
     if (SampleMaskedDepthNearPixel(
             current_depth_, current_target_.mask, cx, cy,
             kDepthSearchRadius, &depth_sample)) {
@@ -2181,7 +2400,7 @@ bool GraspPipeline::BuildLowProfileTopFallback(
 
 bool GraspPipeline::ConfirmTopAlignmentPoint(
     const float alignment_point[3]) {
-    if (!config_.mobile_base.enabled) {
+    if (!config_.mobile_base.enabled || config_.mobile_pickup.enabled) {
         top_alignment_reference_valid_ = false;
         return true;
     }
@@ -2220,7 +2439,235 @@ bool GraspPipeline::ConfirmTopAlignmentPoint(
     return true;
 }
 
+GraspPipeline::SectionPlanResult GraspPipeline::SelectSectionTopGrasp(
+    const GraspGeometryResult& result, const SupportPlane& support,
+    GraspCandidate& candidate, float& grasp_px, float& grasp_py,
+    uint16_t& depth_mm, float cam_point[3], float base_point[3], std::string& error) {
+    error = "no 3D section has sufficient foreground depth, opening and a safe path";
+    auto failure = SectionPlanResult::NoSection;
+    section_view_ = DetectionOverlay(current_target_);
+    const auto publish_sections = [&] {
+        if (camera_view_) {
+            camera_view_->PublishPlan(current_color_, current_depth_, "3D section planning", section_view_);
+        }
+    };
+    cv::Mat mask = current_target_.mask;
+    if (mask.empty() || mask.type() != CV_8UC1) {
+        error = "3D section planning requires a valid target mask";
+        return SectionPlanResult::NoSection;
+    }
+    if (mask.size() != current_depth_.size()) {
+        cv::resize(current_target_.mask, mask, current_depth_.size(), 0, 0, cv::INTER_NEAREST);
+    }
+    const cv::Rect bounds = cv::boundingRect(mask);
+    if (bounds.empty()) {
+        error = "3D section planning requires a nonempty target mask";
+        return SectionPlanResult::NoSection;
+    }
+    if (bounds.x == 0 || bounds.y == 0 ||
+        bounds.br().x == mask.cols || bounds.br().y == mask.rows) {
+        error = "target must be fully inside the RGB-D image for 3D section planning";
+        section_view_.geometry_summary = "Target touches image border";
+        publish_sections();
+        return SectionPlanResult::Clipped;
+    }
+    float fx = 0, fy = 0, cx = 0, cy = 0;
+    if (!camera_->GetIntrinsics(&fx, &fy, &cx, &cy)) {
+        error = "3D section planning requires camera intrinsics";
+        return SectionPlanResult::NoSection;
+    }
+    const auto project = [&](const cv::Point3f& point) -> std::optional<cv::Point> {
+        const auto camera = planner_->BaseToCamera(point);
+        if (!std::isfinite(camera.x) || !std::isfinite(camera.y) ||
+            !std::isfinite(camera.z) || camera.z <= 0.0f) return std::nullopt;
+        const float x = fx * camera.x / camera.z + cx;
+        const float y = fy * camera.y / camera.z + cy;
+        if (x < 0 || y < 0 || x >= mask.cols - 0.5f || y >= mask.rows - 0.5f) return std::nullopt;
+        return cv::Point(cvRound(x), cvRound(y));
+    };
+    const auto& geometry = result.geometry;
+    const auto sections = GraspGeometryPlanner::SampleTopSections(result);
+    if (sections.empty()) {
+        error = "insufficient measured foreground depth for 3D sections";
+        if (!result.error.empty()) error += " (" + result.error + ")";
+        section_view_.geometry_summary = "3D sections | insufficient foreground depth";
+        publish_sections();
+        return SectionPlanResult::NoSection;
+    }
+    const float opening_limit = config_.geometry.gripper_max_width_m;
+    const auto axis = geometry.major_axis * (geometry.length_m * 0.5f);
+    const auto head = project(geometry.center - axis);
+    const auto tail = project(geometry.center + axis);
+    if (head && tail) {
+        section_view_.geometry.push_back({*head, *tail, {255, 210, 25}, "3D axis"});
+    }
+    bool selected = false;
+    float selected_offset_mm = 0.0f;
+    int depth_rejections = 0;
+    int opening_rejections = 0;
+    int path_rejections = 0;
+    for (const auto& section : sections) {
+        const auto low = project(section.low);
+        const auto high = project(section.high);
+        const auto center = project(section.center);
+        if (!low || !high || !center) {
+            ++depth_rejections;
+            continue;
+        }
+        const float offset_m = config_.geometry.fixed_jaw_edge_offset_m;
+        float width = section.RequiredOpening(config_.geometry.footprint_padding_m, offset_m);
+        cv::Scalar color(170, 170, 170);
+        std::string reason;
+        if (section.samples < 12 || section.width_m < 0.008f ||
+            mask.at<uint8_t>(*center) == 0) {
+            reason = "depth";
+        } else if (width > opening_limit) {
+            reason = "wide";
+        } else if (!selected) {
+            // The fixed side follows the calibrated wrist convention in image coordinates.
+            const bool high_is_fixed = high->y > low->y ||
+                (high->y == low->y && high->x >= low->x);
+            const auto other = high_is_fixed ? *low : *high;
+            const auto edge = high_is_fixed ? *high : *low;
+            // Check foreground support inside the section. The jaw itself may
+            // land outside the mask, where the camera sees the floor.
+            const auto interior = project(section.FixedJawPoint(high_is_fixed, -0.003f));
+            const auto contact = section.FixedJawPoint(high_is_fixed, offset_m);
+            auto pixel = project(contact);
+            if (!pixel || !interior || mask.at<uint8_t>(*interior) == 0 ||
+                (offset_m < 0.0f && mask.at<uint8_t>(*pixel) == 0)) {
+                reason = "edge";
+            } else {
+                GraspCandidate trial;
+                trial.grasp_yaw_rad = ImageLineAngleFromHorizontal(
+                    std::atan2(static_cast<float>(edge.y - other.y),
+                                static_cast<float>(edge.x - other.x)));
+                const float surface[3] = {contact.x, contact.y, contact.z};
+                planner_->PlanTopGrasp(surface, trial.grasp_pose, trial.pre_grasp_pose, false);
+                const float offset = config_.planner.gripper_offset;
+                for (auto* pose : {&trial.grasp_pose, &trial.pre_grasp_pose}) {
+                    pose->x -= offset * std::sin(trial.grasp_yaw_rad);
+                    pose->y += offset * std::cos(trial.grasp_yaw_rad);
+                }
+                trial.retreat_pose = trial.lift_pose = trial.pre_grasp_pose;
+                if (config_.top_verification_lift_m > 0.0f) {
+                    trial.retreat_pose = trial.grasp_pose;
+                    trial.retreat_pose.z = std::min(trial.pre_grasp_pose.z,
+                        trial.grasp_pose.z + config_.top_verification_lift_m);
+                }
+                const float clearance = std::max(0.004f, config_.top_minimum_grasp_height_m);
+                EnforceTopSupportClearance(trial, support, clearance);
+                float extension = 0.0f;
+                auto marker = contact;
+                if (config_.geometry.fixed_jaw_contour_limit_m > 0.0f) {
+                    // Compare the silhouette at finger height. Looking down at
+                    // the surface pixel would overestimate the lateral error.
+                    const auto direction = (section.high - section.low) *
+                        ((high_is_fixed ? 1.0f : -1.0f) / section.width_m);
+                    const cv::Point3f tip(trial.grasp_pose.x, trial.grasp_pose.y, trial.grasp_pose.z);
+                    const auto origin = tip - direction * section.FixedJawOffset(offset_m);
+                    extension = GraspSection3D::ContourExtension(
+                        config_.geometry.fixed_jaw_contour_limit_m, [&](float distance) {
+                            const auto p = project(origin + direction * distance);
+                            return p && mask.at<uint8_t>(*p) != 0;
+                        });
+                    for (auto* pose : {&trial.grasp_pose, &trial.pre_grasp_pose,
+                                        &trial.retreat_pose, &trial.lift_pose}) {
+                        pose->x += direction.x * extension;
+                        pose->y += direction.y * extension;
+                        pose->z += direction.z * extension;
+                    }
+                    EnforceTopSupportClearance(trial, support, clearance);
+                    marker = {trial.grasp_pose.x, trial.grasp_pose.y, trial.grasp_pose.z};
+                    pixel = project(marker);
+                    width += extension;
+                }
+                trial.required_width_m = width;
+                trial.width_margin_m = opening_limit - width;
+                const auto within = [&](const Pose3D& pose) {
+                    return planner_->InWorkspace(pose.x, pose.y, pose.z);
+                };
+                if (!pixel) {
+                    reason = "edge";
+                } else if (width > opening_limit) {
+                    reason = "wide";
+                } else if (!within(trial.grasp_pose) || !within(trial.pre_grasp_pose)) {
+                    reason = "range";
+                    failure = SectionPlanResult::OutOfReach;
+                } else {
+                    std::string detail;
+                    const auto validation = executor_->ValidateGraspPoses(
+                        trial.pre_grasp_pose, trial.grasp_pose, trial.retreat_pose, trial.lift_pose,
+                        trial.entry_clearance_z_m, trial.grasp_yaw_rad, true,
+                        std::max(config_.geometry.planning_timeout_ms,
+                                kMinimumCandidateValidationTimeoutMs), &detail);
+                    if (validation != GraspResult::SUCCESS) {
+                        reason = "path";
+                        failure = SectionPlanResult::OutOfReach;
+                        std::cout << "[Pipeline] 3D section " << section.fraction
+                                    << " rejected: " << detail << std::endl;
+                    } else {
+                        selected = true;
+                        trial.geometry_valid = true;
+                        candidate = trial;
+                        const auto cam = planner_->BaseToCamera(marker);
+                        cam_point[0] = cam.x;
+                        cam_point[1] = cam.y;
+                        cam_point[2] = cam.z;
+                        base_point[0] = trial.grasp_pose.x;
+                        base_point[1] = trial.grasp_pose.y;
+                        base_point[2] = trial.grasp_pose.z;
+                        depth_mm = static_cast<uint16_t>(std::clamp(std::lround(cam.z * 1000.0f), 1L, 65535L));
+                        grasp_px = pixel->x;
+                        grasp_py = pixel->y;
+                        section_view_.grasp_pixel = *pixel;
+                        selected_offset_mm = 1000.0f * (section.FixedJawOffset(offset_m) + extension);
+                        if (config_.geometry.fixed_jaw_contour_limit_m > 0.0f) {
+                            section_view_.geometry.push_back({edge, *pixel, {255, 245, 100}, ""});
+                        }
+                        color = {70, 235, 135};
+                        reason = "selected";
+                        std::cout << "[Timing] stage=GRASP_POINT source=3d_section"
+                                    << " target=" << current_target_.label_name
+                                    << " fraction=" << section.fraction << " width_m=" << width
+                                    << " section_width_m=" << section.width_m
+                                    << " contour_mm=" << 1000.0f * extension
+                                    << " jaw_offset_mm=" << selected_offset_mm
+                                    << " edge_px=" << edge.x << "," << edge.y
+                                    << " opening_m=" << opening_limit << " samples=" << section.samples
+                                    << " x_px=" << grasp_px << " y_px=" << grasp_py << std::endl;
+                    }
+                }
+            }
+        }
+        if (reason == "depth" || reason == "edge") ++depth_rejections;
+        if (reason == "wide") ++opening_rejections;
+        if (reason == "range" || reason == "path") ++path_rejections;
+        if (!reason.empty() && reason != "selected") color = {75, 105, 245};
+        const std::string label = reason == "selected"
+            ? std::to_string(cvRound(section.fraction * 100)) + "% " +
+                std::to_string(cvRound(width * 1000)) + "mm"
+            : std::string{};
+        section_view_.geometry.push_back({*low, *high, color, label});
+    }
+    section_view_.geometry_summary = "3D sections | opening " +
+        std::to_string(cvRound(opening_limit * 1000.0f)) + " mm";
+    if (selected) {
+        section_view_.geometry_summary += cv::format(" | fixed jaw %+.1f mm", selected_offset_mm);
+        error.clear();
+    } else {
+        const std::string rejected = "depth " + std::to_string(depth_rejections) +
+            " / width " + std::to_string(opening_rejections) +
+            " / path " + std::to_string(path_rejections);
+        error = "all 3D sections rejected (" + rejected + ")";
+        section_view_.geometry_summary = "3D sections rejected | " + rejected;
+    }
+    publish_sections();
+    return selected ? SectionPlanResult::Ready : failure;
+}
+
 void GraspPipeline::HandleTopPlanning() {
+    section_view_ = {};
     const auto planning_start = std::chrono::steady_clock::now();
     const auto planning_cpu_start = ProcessCpuMillis();
 
@@ -2259,7 +2706,13 @@ void GraspPipeline::HandleTopPlanning() {
     float base_point[3] = {};
     std::string error;
     bool top_grasp_built = false;
-    if (config_.top_position_source == "projected_geometry_center") {
+    auto section_result = SectionPlanResult::NoSection;
+    const bool section_mode = config_.geometry.fixed_jaw_sections;
+    if (section_mode) {
+        section_result = SelectSectionTopGrasp(safety_geometry, support_plane,
+            candidate, grasp_px, grasp_py, depth_mm, cam_point, base_point, error);
+        top_grasp_built = section_result == SectionPlanResult::Ready;
+    } else if (config_.top_position_source == "projected_geometry_center") {
         const GraspCandidate* geometry_candidate = nullptr;
         for (const GraspCandidate& current : safety_geometry.candidates) {
             if (current.strategy != GraspStrategy::TOP ||
@@ -2366,7 +2819,9 @@ void GraspPipeline::HandleTopPlanning() {
             &support_plane);
     }
     if (!top_grasp_built) {
+        if (ReframeClippedSection(section_result)) return;
         if (RetryTransientTopPlanning(error)) return;
+        if (RetryPickupPlanning(!section_mode || section_result == SectionPlanResult::OutOfReach)) return;
         SetState(PipelineState::ERROR,
                 "Top-grasp planning failed: " + error);
         return;
@@ -2397,6 +2852,7 @@ void GraspPipeline::HandleTopPlanning() {
     bool base_alignment_soft_stopped = false;
     base_alignment_command_ = PlanMobileBaseAlignment(
         config_.mobile_base, alignment_point, base_align_attempts_);
+    if (config_.mobile_pickup.enabled) base_alignment_command_ = {};
 
     if (!ValidateMobileBaseVisualProgress(alignment_point)) return;
 
@@ -2491,6 +2947,7 @@ void GraspPipeline::HandleTopPlanning() {
     if (!planner_->InWorkspace(
             candidate.grasp_pose.x, candidate.grasp_pose.y,
             candidate.grasp_pose.z)) {
+        if (RetryPickupPlanning(true)) return;
         SetState(
             PipelineState::ERROR,
             "Top-grasp pose out of workspace: pose=[" +
@@ -2502,6 +2959,7 @@ void GraspPipeline::HandleTopPlanning() {
     if (!planner_->InWorkspace(
             candidate.pre_grasp_pose.x, candidate.pre_grasp_pose.y,
             candidate.pre_grasp_pose.z)) {
+        if (RetryPickupPlanning(true)) return;
         SetState(
             PipelineState::ERROR,
             "Adjusted grasp pose out of workspace after gripper_offset: "
@@ -2516,13 +2974,14 @@ void GraspPipeline::HandleTopPlanning() {
         config_.geometry.planning_timeout_ms,
         kMinimumCandidateValidationTimeoutMs);
     std::string validation_detail;
-    const GraspResult validation_result = executor_->ValidateGraspPoses(
+    const GraspResult validation_result = section_mode ? GraspResult::SUCCESS : executor_->ValidateGraspPoses(
         candidate.pre_grasp_pose, candidate.grasp_pose,
         candidate.retreat_pose, candidate.lift_pose,
         candidate.entry_clearance_z_m,
         candidate.grasp_yaw_rad, true,
         validation_timeout_ms, &validation_detail);
     if (validation_result != GraspResult::SUCCESS) {
+        if (RetryPickupPlanning(true)) return;
         std::string message = "Top-grasp plan validation failed";
         if (!validation_detail.empty()) {
             message += ": " + validation_detail;
@@ -2532,6 +2991,17 @@ void GraspPipeline::HandleTopPlanning() {
         }
         SetState(PipelineState::ERROR, message);
         return;
+    }
+    if (ObserveAfterPickupRecheck(GraspStrategy::TOP)) return;
+    if (!observation_strategy_selected_ && !config_.plan_only) {
+        grasp_strategy_ = GraspStrategy::TOP;
+        observation_strategy_selected_ = true;
+        if (!CanStartDirectTopGrasp(grasp_strategy_)) {
+            stable_count_ = 0;
+            perception_cycle_active_ = false;
+            SetState(PipelineState::OBSERVING, "Moving to the top observation pose");
+            return;
+        }
     }
 
     grasp_strategy_ = GraspStrategy::TOP;
@@ -2584,7 +3054,7 @@ bool GraspPipeline::RetryTransientTopPlanning(const std::string& reason) {
             current_color_, current_depth_, task_id_);
     }
 
-    if (geometry_retry_count_ >= kGeometryRefreshAttempt &&
+    if (geometry_retry_count_ == kGeometryRefreshAttempt &&
         motion_geometry_refresh_count_ < kMotionGeometryMaxRefreshes) {
         ++motion_geometry_refresh_count_;
         if (!FlushCameraAfterMotion("top-grasp depth recovery")) {
@@ -2614,9 +3084,29 @@ bool GraspPipeline::RetryTransientTopPlanning(const std::string& reason) {
 }
 
 void GraspPipeline::HandlePlanning() {
+    section_view_ = {};
     if (current_depth_.empty()) {
         stable_count_ = 0;
         SetState(PipelineState::DETECTING, "No cached depth, detecting again");
+        return;
+    }
+    if (config_.pitch_calibration) {
+        try {
+            CameraPitchReader reader(*config_.pitch_calibration);
+            if (!last_pitch_ticks_ ||
+                std::abs(*last_pitch_ticks_ - reader.StationaryTicks()) > 1) {
+                throw std::runtime_error("camera pitch changed after the RGB-D capture");
+            }
+        } catch (const std::exception& error) {
+            ResetPitchTracking();
+            SetState(PipelineState::DETECTING, error.what());
+            return;
+        }
+    }
+    if (pickup_grasp_pitch_ticks_ &&
+        (!last_pitch_ticks_ || std::abs(*last_pitch_ticks_ - *pickup_grasp_pitch_ticks_) >
+            kPickupPitchToleranceTicks)) {
+        FinishPickupPositioningWithError("Camera pitch left the confirmed grasp view");
         return;
     }
 
@@ -2624,6 +3114,12 @@ void GraspPipeline::HandlePlanning() {
         config_.geometry.strategy == "top";
     if (!observation_strategy_selected_ &&
         explicit_top_strategy) {
+        if (pickup_recheck_pending_ ||
+            (config_.mobile_pickup.direct_top_grasp && config_.geometry.fixed_jaw_sections &&
+            !config_.plan_only && !config_.step_mode && pickup_grasp_pitch_ticks_)) {
+            HandleTopPlanning();
+            return;
+        }
         GraspGeometryResult observation_geometry;
         geometry_planner_->Plan(
             current_depth_, current_target_, *camera_, *planner_,
@@ -2747,7 +3243,7 @@ void GraspPipeline::HandlePlanning() {
                     << std::endl;
             }
         }
-        if (!observation_strategy_selected_ &&
+        if (!config_.geometry.fixed_jaw_sections && !observation_strategy_selected_ &&
             geometry_retry_count_ >= kTopGeometryRecoveryAttempt) {
             GraspGeometryResult fallback_geometry;
             if (BuildLowProfileTopFallback(
@@ -2765,6 +3261,8 @@ void GraspPipeline::HandlePlanning() {
     }
 
     if (!geometry_from_point_cloud && !geometry_recovered) {
+        if (pickup_recheck_pending_ && geometry_retry_count_ >= kPickupMissingFrames &&
+            RetryPickupPlanning()) return;
         if (motion_geometry_confirmation_pending_ &&
             geometry_retry_count_ >= kGeometryRefreshAttempt &&
             motion_geometry_refresh_count_ <
@@ -2784,15 +3282,17 @@ void GraspPipeline::HandlePlanning() {
                 "3D geometry");
             return;
         }
-        if (geometry_retry_count_ < kMaxGeometryAttempts) {
+        const int max_attempts = pickup_recheck_pending_ ? kPickupMissingFrames : kMaxGeometryAttempts;
+        if (geometry_retry_count_ < max_attempts) {
             perception_cycle_active_ = false;
             std::ostringstream retry_message;
             retry_message << "3D geometry unavailable, retrying frame "
                             << geometry_retry_count_ + 1 << "/"
-                            << kMaxGeometryAttempts;
+                            << max_attempts;
             SetState(PipelineState::DETECTING, retry_message.str());
             return;
         }
+        if (RetryPickupPlanning()) return;
         SetState(PipelineState::ERROR,
                 "3D grasp geometry failed: " +
                     grasp_geometry_result_.error);
@@ -2956,7 +3456,6 @@ void GraspPipeline::HandlePlanning() {
         return;
     }
 
-    geometry_retry_count_ = 0;
     last_valid_geometry_ = grasp_geometry_result_.geometry;
     last_valid_geometry_available_ = true;
     last_valid_strategy_ = preferred_candidate->strategy;
@@ -3025,7 +3524,23 @@ void GraspPipeline::HandlePlanning() {
         grasp_geometry_result_.geometry.center.y,
         grasp_geometry_result_.geometry.center.z};
 
-    if (preferred_candidate &&
+    const bool section_top = config_.geometry.fixed_jaw_sections &&
+        preferred_candidate->strategy == GraspStrategy::TOP;
+    if (section_top) {
+        std::string error;
+        const auto section_result = SelectSectionTopGrasp(
+            grasp_geometry_result_, support_plane, *preferred_candidate, debug_grasp_px,
+            debug_grasp_py, depth_mm, cam_point, base_point, error);
+        if (section_result != SectionPlanResult::Ready) {
+            if (ReframeClippedSection(section_result)) return;
+            if (RetryPickupPlanning(section_result == SectionPlanResult::OutOfReach)) return;
+            if (RetryTransientTopPlanning(error)) return;
+            SetState(PipelineState::ERROR, "Top-grasp planning failed: " + error);
+            return;
+        }
+        cx = cvRound(debug_grasp_px);
+        cy = cvRound(debug_grasp_py);
+    } else if (preferred_candidate &&
         preferred_candidate->strategy == GraspStrategy::TOP &&
         config_.top_position_source == "mask_depth") {
         std::string top_error;
@@ -3033,6 +3548,19 @@ void GraspPipeline::HandlePlanning() {
                 *preferred_candidate, debug_grasp_px, debug_grasp_py,
                 depth_mm, cam_point, base_point, top_error,
                 grasp_geometry_result_.foreground_depth_mm)) {
+            if (pickup_recheck_pending_ && ++geometry_retry_count_ < kPickupMissingFrames) {
+                stable_count_ = 0;
+                perception_cycle_active_ = false;
+                if (geometry_retry_count_ == 1 &&
+                    !FlushCameraAfterMotion("pickup grasp depth recheck")) {
+                    SetState(PipelineState::ERROR, "Could not refresh RGB-D for stationary pickup planning");
+                    return;
+                }
+                SetState(PipelineState::DETECTING,
+                        "Waiting for fresh stationary grasp depth: " + top_error);
+                return;
+            }
+            if (RetryPickupPlanning()) return;
             SetState(PipelineState::ERROR,
                     "Top-grasp planning failed: " + top_error);
             return;
@@ -3051,6 +3579,7 @@ void GraspPipeline::HandlePlanning() {
                 *preferred_candidate,
                 debug_grasp_px, debug_grasp_py,
                 depth_mm, cam_point, base_point, top_error)) {
+            if (RetryPickupPlanning()) return;
             SetState(PipelineState::ERROR,
                     "Top-grasp planning failed: " + top_error);
             return;
@@ -3063,6 +3592,7 @@ void GraspPipeline::HandlePlanning() {
             current_depth_.rows);
     }
 
+    geometry_retry_count_ = 0;
     std::cout << "[Pipeline] 3D position (base): [" << base_point[0] << ", "
                 << base_point[1] << ", " << base_point[2] << "]" << std::endl;
 
@@ -3143,6 +3673,7 @@ void GraspPipeline::HandlePlanning() {
 
     base_alignment_command_ = PlanMobileBaseAlignment(
         alignment_config, alignment_point, base_align_attempts_);
+    if (config_.mobile_pickup.enabled) base_alignment_command_ = {};
 
     if (side_pregrasp_alignment_active &&
         have_previous_base_alignment_point_ &&
@@ -3255,13 +3786,14 @@ void GraspPipeline::HandlePlanning() {
                     << std::endl;
     }
 
-    if (!observation_strategy_selected_) {
+    if (!observation_strategy_selected_ && !pickup_recheck_pending_) {
         grasp_strategy_ = preferred_candidate->strategy;
         observation_strategy_selected_ = true;
         std::cout << "[Pipeline] Observation strategy selected after base "
                     "alignment: "
                     << GraspStrategyName(grasp_strategy_) << std::endl;
-        if (!config_.plan_only) {
+        if (!config_.plan_only &&
+            !(section_top && CanStartDirectTopGrasp(grasp_strategy_))) {
             stable_count_ = 0;
             perception_cycle_active_ = false;
             SetState(
@@ -3305,7 +3837,8 @@ void GraspPipeline::HandlePlanning() {
         std::string ik_detail;
         const bool use_top_constraints =
             candidate.strategy == GraspStrategy::TOP;
-        const GraspResult ik_result = executor_->ValidateGraspPoses(
+        const GraspResult ik_result = section_top && &candidate == preferred_candidate
+            ? GraspResult::SUCCESS : executor_->ValidateGraspPoses(
             candidate.pre_grasp_pose, candidate.grasp_pose,
             candidate.retreat_pose, candidate.lift_pose,
             candidate.entry_clearance_z_m,
@@ -3333,6 +3866,7 @@ void GraspPipeline::HandlePlanning() {
     }
 
     if (!selected_candidate) {
+        if (RetryPickupPlanning(true)) return;
         std::ostringstream message;
         message << "No safe 3D grasp candidate";
         for (const GraspCandidate& candidate :
@@ -3344,6 +3878,7 @@ void GraspPipeline::HandlePlanning() {
         SetState(PipelineState::ERROR, message.str());
         return;
     }
+    if (ObserveAfterPickupRecheck(selected_candidate->strategy)) return;
 
     grasp_strategy_ = selected_candidate->strategy;
     grasp_pose_ = selected_candidate->grasp_pose;

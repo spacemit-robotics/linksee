@@ -1236,6 +1236,7 @@ bool GraspGeometryPlanner::Plan(
             } else {
                 result.geometry = silhouette_geometry;
                 result.object_points = std::move(silhouette_points);
+                result.object_points_from_silhouette = true;
             }
             result.candidates = GenerateCandidates(
                 result.geometry, result.object_points, config_,
@@ -1551,6 +1552,107 @@ bool GraspGeometryPlanner::EstimateObjectGeometry(
     return true;
 }
 
+float GraspSection3D::FixedJawOffset(float requested_m) const {
+    // Preserve the inward limit for narrow objects (35% of the half-width).
+    return std::max(requested_m, -0.175f * width_m);
+}
+
+cv::Point3f GraspSection3D::FixedJawPoint(bool high_is_fixed, float offset_m) const {
+    if (!(width_m > 0.0f)) return center;
+    const auto& edge = high_is_fixed ? high : low;
+    const auto& opposite = high_is_fixed ? low : high;
+    const float offset = FixedJawOffset(offset_m);
+    return edge + (edge - opposite) * (offset / width_m);
+}
+
+float GraspSection3D::ContourExtension(float limit_m, const std::function<bool(float)>& inside) {
+    // Stop at the first exit. A second blob farther along the ray may belong
+    // to another object or to the opposite end of a curved object.
+    constexpr float step_m = 0.0005f;
+    float distance = 0.0f;
+    while (distance < limit_m && inside(distance)) {
+        distance = std::min(limit_m, distance + step_m);
+    }
+    return distance;
+}
+
+float GraspSection3D::RequiredOpening(float padding_m, float offset_m) const {
+    return width_m + 2.0f * padding_m + std::max(0.0f, offset_m);
+}
+
+std::vector<GraspSection3D> GraspGeometryPlanner::SampleTopSections(
+    const GraspGeometryResult& result) {
+    const auto& geometry = result.geometry;
+    const auto& points = result.object_points;
+    if (result.object_points_from_silhouette || !geometry.valid ||
+        geometry.table.inlier_count <= 0 || points.size() < 24) return {};
+    const auto& major = geometry.major_axis;
+    const auto& minor = geometry.minor_axis;
+    const auto& plane = geometry.table;
+    std::vector<float> positions;
+    positions.reserve(points.size());
+    for (const auto& point : points) positions.push_back(Dot(point, major));
+    const float first = Percentile(positions, 0.05f);
+    const float last = Percentile(positions, 0.95f);
+    const float span = last - first;
+    if (span < 0.015f) return {};
+
+    const float band = Clamp(span * 0.065f, 0.007f, 0.014f);
+    std::vector<GraspSection3D> sections;
+    for (const float fraction : {0.50f, 0.375f, 0.625f, 0.25f, 0.75f, 0.125f, 0.875f}) {
+        const float seed = first + span * fraction;
+        std::vector<float> before, after, center;
+        for (std::size_t i = 0; i < points.size(); ++i) {
+            const float distance = positions[i] - seed;
+            if (std::fabs(distance) <= band) center.push_back(Dot(points[i], minor));
+            else if (distance >= -3.0f * band && distance < -band) {
+                before.push_back(Dot(points[i], minor));
+            } else if (distance > band && distance <= 3.0f * band) {
+                after.push_back(Dot(points[i], minor));
+            }
+        }
+        GraspSection3D section;
+        section.fraction = fraction;
+        const float lateral = center.empty() ? Dot(geometry.center, minor) : Percentile(center, 0.50f);
+        section.center = Add(Add(Scale(major, seed), Scale(minor, lateral)),
+                            Scale(plane.normal, geometry.height_m - plane.d));
+        section.low = section.high = section.center;
+        if (center.size() < 8) {
+            sections.push_back(section);
+            continue;
+        }
+        float slope = 0.0f;
+        if (before.size() >= 8 && after.size() >= 8) {
+            slope = Clamp((Percentile(after, 0.50f) - Percentile(before, 0.50f)) /
+                            (4.0f * band), -1.0f, 1.0f);
+        }
+        const cv::Point3f tangent = Normalize(Add(major, Scale(minor, slope)));
+        const cv::Point3f opening = Normalize(Cross(plane.normal, tangent));
+        std::vector<float> cross_positions, heights;
+        for (const auto& point : points) {
+            const auto offset = Subtract(point, section.center);
+            if (std::fabs(Dot(offset, tangent)) > band ||
+                std::fabs(Dot(offset, opening)) > geometry.width_m * 0.8f + 0.01f) continue;
+            cross_positions.push_back(Dot(point, opening));
+            heights.push_back(Dot(point, plane.normal) + plane.d);
+        }
+        section.samples = static_cast<int>(cross_positions.size());
+        if (section.samples >= 12) {
+            const float low = Percentile(cross_positions, 0.04f);
+            const float high = Percentile(cross_positions, 0.96f);
+            const float height = Percentile(heights, 0.80f);
+            const auto anchor = Add(Scale(tangent, Dot(section.center, tangent)),
+                                    Scale(plane.normal, height - plane.d));
+            section.width_m = high - low;
+            section.low = Add(anchor, Scale(opening, low));
+            section.high = Add(anchor, Scale(opening, high));
+            section.center = Add(anchor, Scale(opening, (low + high) * 0.5f));
+        }
+        sections.push_back(section);
+    }
+    return sections;
+}
+
 std::vector<GraspCandidate> GraspGeometryPlanner::GenerateCandidates(
     const ObjectGeometry3D& geometry,
     const std::vector<cv::Point3f>& object_points,
@@ -1626,7 +1728,7 @@ std::vector<GraspCandidate> GraspGeometryPlanner::GenerateCandidates(
 
         if (geometry_requires_side) {
             Reject(top, "3D geometry requires side grasp");
-        } else if (object_width_m + kMinimumGripperClearanceM >
+        } else if (!config.fixed_jaw_sections && object_width_m + kMinimumGripperClearanceM >
             config.gripper_max_width_m) {
             Reject(top, "required top opening exceeds gripper width");
         } else {

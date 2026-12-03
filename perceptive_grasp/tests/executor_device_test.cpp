@@ -171,6 +171,33 @@ void ConnectionAndOwnership() {
     assert(fixture.state->holds == 0);
 }
 
+void PickupDriveFeedback() {
+    Fixture fixture;
+    auto device = fixture.Device();
+    device->Connect();
+    auto& jaw = fixture.state->gripper;
+    jaw.positions = {0.49624};
+    jaw.loads = {-0.036};
+    const auto open = device->PickupDriveBlocker();
+    assert(open.find("0.496") != std::string::npos && open.find("0.08") != std::string::npos);
+    jaw.positions = {0.00615};
+    jaw.loads = {0.048};
+    assert(device->PickupDriveBlocker().empty());
+    jaw.command_active = true;
+    assert(device->PickupDriveBlocker().find("active") != std::string::npos);
+    jaw.command_active = false;
+    jaw.holding = true;
+    assert(device->PickupDriveBlocker().find("held object") != std::string::npos);
+    jaw.holding = false;
+    jaw.loads = {-0.11};
+    assert(device->PickupDriveBlocker().find("load") != std::string::npos);
+    jaw.loads = {0};
+    fixture.state->arm.moving = true;
+    assert(device->PickupDriveBlocker().find("arm motion") != std::string::npos);
+    assert(fixture.state->arm_writes == 0 && fixture.state->gripper_writes == 0 &&
+            fixture.state->torque_writes == 0 && fixture.state->holds == 0);
+}
+
 void EnableTakesTorqueOnce() {
     Fixture fixture;
     // A freshly powered rig reports torque released on both roles.
@@ -222,6 +249,11 @@ void AlreadyEnabledDeviceCanMoveWithoutEnable() {
     assert(fixture.state->arm_writes == arm_writes);
     assert(fixture.state->gripper_writes == hand_writes);
     assert(fixture.state->torque_writes == 0 && fixture.state->enable_calls == 0);
+    assert(!device->Failed() && device->ReadGripper().holding == true);
+    device->FollowArm({0.1f}, 0.2);
+    device->FollowGripper(0.5, 0.2);
+    assert(fixture.state->arm_writes == arm_writes + 1);
+    assert(fixture.state->gripper_writes == hand_writes + 1);
 }
 
 void ReadFailure(bool stale, bool active) {
@@ -333,6 +365,23 @@ void PlannerLimitsDoNotExpandDeviceRange() {
     Reject([] { perceptive_grasp::PlannerJointRange(2, 1); });
 }
 
+void LegalRecoveryTargetFromMeasuredElbowLimitOvershoot() {
+    Fixture fixture;
+    constexpr double lower = -1.809772;
+    constexpr double upper = 1.539725;
+    fixture.definition.arm.joints[0] = {"elbow_flex", lower, upper};
+    fixture.state->arm.joints_rad = {1.54894};
+    auto device = fixture.Device();
+    device->Connect();
+    assert(device->ReadArm().joints_rad[0] > upper);
+
+    const auto bounds = perceptive_grasp::PlannerJointRange(lower, upper);
+    device->FollowGripper(0.0, 0.25);
+    device->FollowArm({bounds.second}, 0.2);
+    device->FollowArm({0.101f}, 0.2);
+    assert(fixture.state->arm_writes == 2 && !device->Failed());
+}
+
 void RefusedContinuationAndPartialWrite() {
     Fixture fixture;
     auto device = fixture.Device();
@@ -370,6 +419,7 @@ void RefusedContinuationAndPartialWrite() {
 int main() {
     ConnectionAndOwnership();
     EnableTakesTorqueOnce();
+    PickupDriveFeedback();
     EnableWithoutConnectionOrInPositionModeIsRefused();
     AlreadyEnabledDeviceCanMoveWithoutEnable();
     ReadFailure(false, false);
@@ -381,6 +431,7 @@ int main() {
     UncalibratedAndUnconfirmedHold();
     StopLatchesAfterInFlightWrite();
     PlannerLimitsDoNotExpandDeviceRange();
+    LegalRecoveryTargetFromMeasuredElbowLimitOvershoot();
     RefusedContinuationAndPartialWrite();
     std::cout << "executor device migration passed\n";
 }

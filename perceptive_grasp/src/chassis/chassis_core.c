@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* ==========================================================================
  * Driver Registry
@@ -155,6 +156,25 @@ int chassis_get_odom(struct chassis_dev *dev,
     return CHASSIS_OK;
 }
 
+int chassis_get_fresh_odom(struct chassis_dev *dev, chassis_velocity_t *out_vel,
+        chassis_pose_t *out_pose, unsigned max_age_ms, uint64_t *feedback_ns) {
+    if (!dev || !out_vel || !out_pose || !max_age_ms) return -EINVAL;
+    pthread_mutex_lock(&dev->odom_lock);
+    struct timespec now = {0};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    uint64_t now_ns = (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+    uint64_t timestamp = dev->odom_feedback_ns;
+    const bool fresh = timestamp > 0 && timestamp <= now_ns &&
+        now_ns - timestamp <= (uint64_t)max_age_ms * 1000000;
+    if (fresh) {
+        *out_vel = dev->cur_vel;
+        *out_pose = dev->cur_pose;
+        if (feedback_ns) *feedback_ns = timestamp;
+    }
+    pthread_mutex_unlock(&dev->odom_lock);
+    return fresh ? CHASSIS_OK : -ENODATA;
+}
+
 void chassis_tick(struct chassis_dev *dev, float dt_s) {
     if (!dev)
         return;
@@ -163,18 +183,17 @@ void chassis_tick(struct chassis_dev *dev, float dt_s) {
         dev->ops->tick(dev, dt_s);
 }
 
-void chassis_brake(struct chassis_dev *dev) {
+int chassis_brake(struct chassis_dev *dev) {
     if (!dev)
-        return;
+        return -EINVAL;
 
     if (dev->ops && dev->ops->brake) {
-        dev->ops->brake(dev);
-        return;
+        return dev->ops->brake(dev);
     }
 
     /* Default: send zero velocity */
     chassis_velocity_t zero = {0.0f, 0.0f, 0.0f};
-    chassis_set_velocity(dev, &zero);
+    return chassis_set_velocity(dev, &zero);
 }
 
 void chassis_relax(struct chassis_dev *dev) {

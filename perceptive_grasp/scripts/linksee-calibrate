@@ -1,0 +1,666 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 SpacemiT (Hangzhou) Technology Co. Ltd.
+# SPDX-License-Identifier: Apache-2.0
+"""Run the Linksee calibration stages in ./calibration."""
+
+import argparse
+from contextlib import ExitStack, contextmanager
+from datetime import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+
+
+def settings():
+    """Find the checked-out or installed app and, when available, its SDK prefix."""
+    launcher_root = Path(__file__).resolve().parent.parent
+    installed_app = launcher_root / "share/perceptive_grasp"
+    sdk_root = next(
+        (
+            parent
+            for parent in (launcher_root, *launcher_root.parents)
+            if (parent / "build/envsetup.sh").is_file()
+        ),
+        None,
+    )
+    sdk_app = (
+        sdk_root / "application/ros2/linksee/perceptive_grasp" if sdk_root else None
+    )
+    app = next(
+        (
+            path
+            for path in (launcher_root, installed_app, sdk_app)
+            if path and (path / "scripts/calibrate_camera_pitch.py").is_file()
+        ),
+        None,
+    )
+    if app is None:
+        raise FileNotFoundError("找不到 Linksee 标定脚本，请构建安装当前版本的 Linksee")
+
+    configured_prefix = os.environ.get("PREFIX")
+    prefixes = (
+        launcher_root if installed_app.is_dir() else None,
+        Path(configured_prefix) if configured_prefix else None,
+        sdk_root / "output/staging" if sdk_root else None,
+    )
+    prefix = next((path for path in prefixes if path and (path / "bin").is_dir()), None)
+    return app, prefix
+
+
+def configure_python(app, prefix):
+    def prepend(name, directory):
+        if directory.is_dir():
+            parts = [
+                part
+                for part in os.environ.get(name, "").split(os.pathsep)
+                if part and part != str(directory)
+            ]
+            os.environ[name] = os.pathsep.join([str(directory), *parts])
+
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(app / "scripts"))
+    if prefix:
+        prepend("PATH", prefix / "bin")
+        prepend("LD_LIBRARY_PATH", prefix / "lib")
+        prepend("PYTHONPATH", prefix / "python")
+        sys.path.insert(0, str(prefix / "python"))
+
+    venv = Path.home() / ".venv-grasp/bin/python"
+    if sys.prefix == sys.base_prefix and venv.is_file():
+        os.execv(venv, [str(venv), str(Path(__file__).resolve()), *sys.argv[1:]])
+
+
+def require(path, stage):
+    if not path.is_file():
+        raise FileNotFoundError(f"请先完成 {stage}，缺少 {path.name}")
+    return path
+
+
+def relative_path(owner, value):
+    return (owner.parent / Path(os.path.expandvars(value)).expanduser()).resolve()
+
+
+def attempt_dir(parent):
+    parent.mkdir(parents=True, exist_ok=True)
+    return Path(
+        tempfile.mkdtemp(prefix=datetime.now().strftime("%Y%m%d-%H%M%S-"), dir=parent)
+    )
+
+
+def publish_link(destination, target):
+    """Publish a completed dataset without copying it."""
+    destination.symlink_to(target.relative_to(destination.parent))
+
+
+class Calibration:
+    def __init__(self, app, config):
+        import yaml
+
+        self.yaml = yaml
+        self.app = app
+        self.source = config
+        self.root = Path.cwd() / "calibration"
+        self.config = self.root / "config/grasp_pipeline.yaml"
+        self.device_plan = self.root / "so101/linksee_so101.yaml"
+        self.arm_file = self.device_plan.parent / "so101_calibration.json"
+        self.gripper_file = self.device_plan.parent / "so101_gripper_calibration.json"
+        self.pitch_profile = self.root / "camera-pitch.yaml"
+        self.hand_eye = self.root / "hand-eye/result.json"
+        self.pitch_model = self.root / "pitch-extrinsics.json"
+        self.mapped_config = self.config.with_name("grasp_pipeline_pitch.yaml")
+        if self.root.is_symlink():
+            raise ValueError("calibration/ 必须是当前工作目录下的实际目录")
+
+    def read_yaml(self, path):
+        try:
+            value = self.yaml.safe_load(path.read_text(encoding="utf-8"))
+        except self.yaml.YAMLError as error:
+            raise ValueError(f"{path} 不是有效的 YAML 配置") from error
+        if not isinstance(value, dict):
+            raise ValueError(f"{path} 缺少配置内容")
+        return value
+
+    def write_yaml(self, path, data, *, validate=False):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        draft = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                prefix=f".{path.name}.",
+                dir=path.parent,
+                delete=False,
+            ) as stream:
+                draft = Path(stream.name)
+                self.yaml.safe_dump(data, stream, sort_keys=False, allow_unicode=True)
+            if validate:
+                # Keep relative model and calibration paths valid during validation.
+                self.run("perceptive_grasp_core", "--config", draft, "--validate-config")
+            os.link(draft, path)
+        finally:
+            if draft is not None:
+                draft.unlink()
+
+    def plan_for(self, config):
+        return relative_path(
+            config, self.read_yaml(config)["manipulator"]["device_plan"]
+        )
+
+    def arm_port(self, plan):
+        device = self.read_yaml(plan)["device"]
+        arm = device["arm"]["options"]["port"]
+        gripper = device["effector"]["options"]["port"]
+        if (
+            not Path(arm).is_absolute()
+            or Path(arm).resolve() != Path(gripper).resolve()
+        ):
+            raise ValueError("SO101 机械臂和夹爪需要配置为同一条绝对串口路径")
+        return arm
+
+    @contextmanager
+    def session_lock(self):
+        self.root.mkdir(exist_ok=True)
+        with (self.root / ".lock").open("a") as lease:
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise ValueError("当前目录已有标定正在进行") from error
+            yield
+
+    def prepare(self, port):
+        if self.config.is_file():
+            if (
+                port
+                and Path(port).resolve()
+                != Path(self.arm_port(self.device_plan)).resolve()
+            ):
+                raise ValueError("本轮已经绑定机械臂串口，请在新的工作目录重新标定")
+            return
+        source = require(self.source, "Linksee 设备配置")
+        config = self.read_yaml(source)
+        manipulator = config["manipulator"]
+        old_plan = self.plan_for(source)
+        plan = self.read_yaml(old_plan)
+        if (
+            plan["device"]["arm"]["driver"] != "so101"
+            or plan["device"]["effector"]["driver"] != "so101_gripper"
+        ):
+            raise ValueError("此流程需要 SO101 机械臂与原配夹爪")
+        arm_port = port or self.arm_port(old_plan)
+        if not Path(arm_port).is_absolute():
+            raise ValueError("机械臂串口必须是绝对路径")
+        if (
+            int(plan["device"]["effector"]["options"]["gripper_id"]) != 6
+            or str(plan["device"]["arm"]["options"]["arm_ids"]).replace(" ", "")
+            != "1,2,3,4,5"
+        ):
+            raise ValueError("此流程使用 SO101 关节 ID 1–5 和夹爪 ID 6")
+
+        old_model = relative_path(source, manipulator["model"])
+        model = json.loads(old_model.read_text(encoding="utf-8"))
+        old_urdf = require(relative_path(old_model, model["urdf"]), "模型配置")
+        detector = config["detection"]
+        old_detector = require(
+            relative_path(source, detector["config_path"]), "检测器配置"
+        )
+        chassis = (config.get("mobile_base") or {}).get("dev_path")
+        if chassis and Path(arm_port).resolve() == Path(chassis).expanduser().resolve():
+            raise ValueError("机械臂串口与底盘串口相同")
+
+        backup = self.root / "previous"
+        backup.mkdir(parents=True, exist_ok=True)
+        previous = [source, old_plan]
+        previous.extend(
+            relative_path(source, value)
+            for value in manipulator.get("calibration_resources", [])
+        )
+        for file in previous:
+            if file.is_file() and not (backup / file.name).exists():
+                shutil.copy2(file, backup / file.name)
+
+        for role, option, target in (
+            ("arm", "arm_calibration", self.arm_file),
+            ("effector", "gripper_calibration", self.gripper_file),
+        ):
+            plan["device"][role]["options"].update(
+                port=arm_port, **{option: target.name}
+            )
+        if self.device_plan.exists():
+            if self.read_yaml(self.device_plan) != plan:
+                raise ValueError("本轮设备配置与当前输入不一致，请用新的工作目录标定")
+        else:
+            self.write_yaml(self.device_plan, plan)
+        new_urdf = self.root / "urdf/so101.urdf"
+        new_urdf.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(old_urdf, new_urdf)
+        new_model = self.root / "config/devices/so101_model.json"
+        new_model.parent.mkdir(parents=True, exist_ok=True)
+        model["urdf"] = "../../urdf/so101.urdf"
+        new_model.write_text(json.dumps(model, indent=2) + "\n", encoding="utf-8")
+        config["camera"].pop("pitch_calibration", None)
+        las2 = config["camera"].get("spacemit_las2", {})
+        for key in ("calib_path", "model_path"):
+            if las2.get(key):
+                las2[key] = str(relative_path(source, las2[key]))
+        manipulator.update(
+            device_plan="../so101/linksee_so101.yaml",
+            model="devices/so101_model.json",
+            urdf_path="../urdf/so101.urdf",
+            calibration_resources=[
+                "../so101/" + path.name for path in (self.arm_file, self.gripper_file)
+            ],
+        )
+        detector["config_path"] = str(old_detector)
+        self.write_yaml(self.config, config)
+        print(f"标定目录 {self.root}", flush=True)
+
+    def run(self, *command):
+        subprocess.run([str(arg) for arg in command], check=True)
+
+    def script(self, name, *arguments):
+        self.run(sys.executable, self.app / "scripts" / name, *arguments)
+
+    @contextmanager
+    def arm_lock(self, plan):
+        device = self.read_yaml(plan)["device"]
+        resources = {device[role]["resource_id"] for role in ("arm", "effector")}
+        resources.add("so101_main")
+        directory = Path(
+            os.environ.get(
+                "MANIPULATION_LOCK_DIRECTORY", "/run/lock/spacemit-manipulation"
+            )
+        )
+        if not directory.is_dir():
+            try:
+                directory.mkdir(mode=0o1777)
+            except FileExistsError:
+                pass
+            else:
+                directory.chmod(0o1777)
+        with ExitStack() as stack:
+            for resource in sorted(resources):
+                if Path(resource).name != resource or resource in ("", ".", ".."):
+                    raise ValueError("机械臂资源 ID 无效")
+                lock = stack.enter_context((directory / (resource + ".lock")).open("a"))
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as error:
+                    raise ValueError(
+                        "机械臂串口正在使用，请结束其他控制程序"
+                    ) from error
+            yield
+
+    def arm_tool(self, plan, operation):
+        port = self.arm_port(plan)
+        with self.arm_lock(plan):
+            self.run("so101-calibrate", "--port", port, "--site", self.root, operation)
+
+    def verify_arm(self):
+        from spacemit_manipulation import DeviceClient
+
+        require(self.arm_file, "arm")
+        require(self.gripper_file, "arm")
+        executable = shutil.which("manipulation-device")
+        if executable is None:
+            raise FileNotFoundError(
+                "未安装 manipulation-device，请先构建安装 manipulation"
+            )
+        with DeviceClient(executable, self.device_plan, allow_motion=False) as client:
+            state = client.state()
+        if state.get("joint_reference_verified") is not True or any(
+            state.get(key)
+            for key in ("moving", "fault", "effector_moving", "effector_fault")
+        ):
+            raise ValueError("机械臂参考系、静止状态或故障检查未通过")
+        print("机械臂参考系已确认，机械臂和夹爪静止且无故障", flush=True)
+
+    def arm(self, args):
+        self.prepare(args.port)
+        if args.resume:
+            if not self.arm_file.exists() and not self.gripper_file.exists():
+                self.arm_tool(self.device_plan, "capture")
+            require(self.arm_file, "arm capture")
+            require(self.gripper_file, "arm capture")
+            self.arm_tool(self.device_plan, "limits")
+        elif not self.arm_file.exists() or not self.gripper_file.exists():
+            print(
+                "支撑机械臂、释放扭矩。按工具提示摆到模型零位，再采集行程。", flush=True
+            )
+            self.arm_tool(self.device_plan, "all")
+        self.verify_arm()
+
+    def pitch_connection(self, config, plan, args):
+        from camera_pitch import load_config
+
+        if self.pitch_profile.is_file():
+            profile, _, _, _ = load_config(self.pitch_profile)
+            return profile["port"], profile["servo_id"], profile["baud"]
+        arm = Path(self.arm_port(plan)).resolve()
+        chassis = (self.read_yaml(config).get("mobile_base") or {}).get("dev_path")
+        excluded = {arm}
+        if chassis:
+            excluded.add(Path(chassis).expanduser().resolve())
+        if args.port:
+            port = Path(args.port)
+        else:
+            choices = [
+                path
+                for path in sorted(
+                    Path("/dev/serial/by-id").glob("usb-1a86_USB_Single_Serial_*-if00")
+                )
+                if path.exists() and path.resolve() not in excluded
+            ]
+            if len(choices) != 1:
+                raise ValueError(
+                    "无法唯一识别云台串口，请用 --port 指定云台的 /dev/serial/by-id/ 路径"
+                )
+            port = choices[0]
+        if not port.is_absolute() or port.resolve(strict=True) in excluded:
+            raise ValueError("云台必须使用独立于机械臂和底盘的绝对串口路径")
+        return str(port), args.id, args.baud
+
+    def status(self, args):
+        config = self.config if self.config.is_file() else self.source
+        plan = self.plan_for(config)
+        errors = []
+        for operation in (
+            lambda: self.arm_tool(plan, "status"),
+            lambda: self.script(
+                "camera_pitch.py", *self.pitch_connection(config, plan, args)
+            ),
+        ):
+            try:
+                operation()
+            except (OSError, ValueError, subprocess.CalledProcessError) as error:
+                print(error, file=sys.stderr)
+                errors.append(error)
+        return 1 if errors else 0
+
+    def teach_pitch(self, args):
+        self.verify_arm()
+        if self.pitch_profile.exists():
+            raise FileExistsError(f"行程已保存于 {self.pitch_profile}")
+        connection = self.pitch_connection(self.config, self.device_plan, args)
+        self.script(
+            "camera_pitch.py",
+            *connection,
+            "--teach",
+            self.pitch_profile,
+            "--allow-motion",
+        )
+
+    def capture_hand_eye(self, args):
+        self.verify_arm()
+        require(self.pitch_profile, "pitch")
+        if self.hand_eye.exists():
+            previous = self.hand_eye.resolve()
+            if (
+                self.hand_eye.is_symlink()
+                and previous.is_relative_to(self.hand_eye.parent.resolve())
+                and json.loads(previous.read_text(encoding="utf-8")).get(
+                    "quality_passed"
+                )
+                is False
+            ):
+                self.hand_eye.unlink()
+                print(f"原手眼报告未达标，已保留在 {previous}", flush=True)
+            else:
+                raise FileExistsError(f"手眼标定结果已保存于 {self.hand_eye}")
+        dataset = attempt_dir(self.hand_eye.parent) / "samples"
+        selected_pitch = (
+            ("--camera-pitch-target", args.pitch) if args.pitch is not None else ()
+        )
+        self.script(
+            "calibrate_hand_eye.py",
+            "--config",
+            self.config,
+            "--installation-id",
+            "linksee_site",
+            "--camera-pitch-center",
+            self.pitch_profile,
+            *selected_pitch,
+            "--charuco-squares-x",
+            4,
+            "--charuco-squares-y",
+            5,
+            "--charuco-square-length",
+            args.square_mm / 1000,
+            "--charuco-marker-length",
+            args.marker_mm / 1000,
+            "--max-distance",
+            0.60,
+            "--num-poses",
+            15,
+            "--dataset-dir",
+            dataset,
+        )
+        self.script(
+            "calibrate_hand_eye.py",
+            "--solve-only",
+            "--installation-id",
+            "linksee_site",
+            "--dataset-dir",
+            dataset,
+        )
+        result = require(dataset / "result.json", "手眼求解")
+        if (
+            json.loads(result.read_text(encoding="utf-8")).get("quality_passed")
+            is not True
+        ):
+            raise ValueError(f"手眼报告未通过质量检查，原始数据保存在 {dataset}")
+        publish_link(self.hand_eye, result)
+        print(f"手眼标定 {self.hand_eye}", flush=True)
+
+    def move_pitch(self, args):
+        require(self.pitch_profile, "pitch")
+        self.script(
+            "camera_pitch.py",
+            "--config",
+            self.pitch_profile,
+            "--move",
+            args.ticks,
+            "--allow-motion",
+        )
+
+    def map_pitch(self, _args):
+        require(self.pitch_profile, "pitch")
+        report = require(self.hand_eye, "hand-eye")
+        if (
+            json.loads(report.read_text(encoding="utf-8")).get("quality_passed")
+            is not True
+        ):
+            raise ValueError(
+                "当前手眼报告未达标，请先重新运行 linksee-calibrate hand-eye"
+            )
+        if not self.pitch_model.exists():
+            attempt = attempt_dir(self.root / "pitch-samples")
+            dataset = attempt / "samples"
+            self.script(
+                "calibrate_camera_pitch.py",
+                "collect",
+                "--reference",
+                self.hand_eye,
+                "--config",
+                self.config,
+                "--pitch-profile",
+                self.pitch_profile,
+                "--dataset-dir",
+                dataset,
+                "--move-pitch",
+            )
+            model = attempt / "pitch-extrinsics.json"
+            self.script(
+                "calibrate_camera_pitch.py",
+                "fit",
+                "--dataset-dir",
+                dataset,
+                "--output",
+                model,
+            )
+            publish_link(self.pitch_model, require(model, "云台转轴拟合"))
+        if not self.mapped_config.exists():
+            candidate = self.read_yaml(self.config)
+            candidate["camera"]["pitch_calibration"] = "../pitch-extrinsics.json"
+            self.write_yaml(self.mapped_config, candidate)
+        print(f"云台转轴 {self.pitch_model}\n抓取配置 {self.mapped_config}", flush=True)
+
+    def mobile(self, args):
+        output = self.mapped_config.with_name("grasp_pipeline_mobile_pickup.yaml")
+        if output.exists() or output.is_symlink():
+            raise ValueError(f"保留已有配置 {output}，请直接编辑并用 --validate-config 检查")
+        config = self.read_yaml(require(self.mapped_config, "map"))
+        if not config.get("camera", {}).get("pitch_calibration"):
+            raise ValueError("请先完成云台映射并检查 camera.pitch_calibration")
+        base = config.setdefault("mobile_base", {})
+        base["enabled"] = args.automatic
+        if args.automatic:
+            port = base.get("dev_path", "")
+            if not Path(port).is_absolute():
+                raise ValueError("请在云台配置中填写底盘串口 mobile_base.dev_path")
+            if Path(port).resolve() == Path(self.arm_port(self.plan_for(self.mapped_config))).resolve():
+                raise ValueError("机械臂和底盘不能共用串口")
+        config["mobile_pickup"] = {
+            "enabled": True,
+            "near_ticks": args.near,
+            "search_ticks": [args.near, *args.views],
+            "approach_mode": "automatic" if args.automatic else "scan",
+            "auto_turn": args.automatic,
+            "direct_top_grasp": True,
+            "fast_cycle": True,
+        }
+        self.write_yaml(output, config, validate=True)
+        print(f"抓取配置 {output}")
+        print("执行抓取时底盘可自动转向和前进，无避障。" if args.automatic else "底盘已禁用。")
+
+    def check(self, _args):
+        require(self.mapped_config, "map")
+        core = shutil.which("perceptive_grasp_core")
+        if core:
+            options = subprocess.run(
+                [core, "--help"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            if options.returncode == 0 and "--check-camera-pitch" in options.stdout:
+                self.run(core, "--config", self.mapped_config, "--validate-config")
+                self.run(core, "--config", self.mapped_config, "--check-camera-pitch")
+                return
+        self.check_model()
+        print("抓取运行需要安装支持动态外参的 Linksee 版本。", flush=True)
+
+    def check_model(self):
+        import numpy as np
+
+        from calibrate_camera_pitch import rotate_about_axis
+        from camera_pitch import load_config
+        from hand_eye_collection import open_camera_pitch
+
+        profile, _, _, _ = load_config(require(self.pitch_profile, "pitch"))
+        model = json.loads(require(self.pitch_model, "map").read_text(encoding="utf-8"))
+        fields = ("port", "servo_id", "baud")
+        if any(profile[name] != model[name] for name in fields):
+            raise ValueError("云台转轴模型与行程配置属于不同串口或舵机")
+        settings = SimpleNamespace(
+            config=self.config, camera_pitch=[profile[name] for name in fields]
+        )
+        with ExitStack() as resources:
+            servo = open_camera_pitch(resources, settings, self.device_plan)
+            if servo.model_number != model["model_number"]:
+                raise ValueError("当前云台舵机型号与标定记录不符")
+            ticks = servo.stationary_ticks()
+        if not model["min_ticks"] <= ticks <= model["max_ticks"]:
+            raise ValueError(f"当前云台位置 {ticks} ticks 超出已标定范围")
+        adjustment = rotate_about_axis(
+            model["axis_base"],
+            np.asarray(model["pivot_base_m"]),
+            model["radians_per_tick"] * (ticks - model["reference_ticks"]),
+        )
+        transform = adjustment @ np.asarray(model["T_base_camera_reference"])
+        print(f"ticks={ticks} T_base_camera={transform.tolist()}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Linksee 标定。结果统一保存在当前目录的 calibration/。"
+    )
+    parser.add_argument(
+        "--config", type=Path, help="指定本机抓取配置，默认使用 Linksee 自带配置"
+    )
+    commands = parser.add_subparsers(dest="action", required=True)
+    for name, description in (
+        ("status", "只读检查机械臂和云台"),
+        ("pitch", "示教云台安全行程"),
+    ):
+        command = commands.add_parser(name, help=description)
+        command.add_argument("--port", help="云台串口，默认自动识别")
+        command.add_argument("--id", type=int, default=1, help="云台舵机 ID，默认 1")
+        command.add_argument("--baud", type=int, default=1000000, help="云台串口波特率")
+    arm = commands.add_parser("arm", help="标定 SO101 关节和夹爪")
+    arm.add_argument("--port", help="机械臂串口，默认读取设备配置")
+    arm.add_argument(
+        "--resume", action="store_true", help="中位已确认后，继续采集或写入行程限位"
+    )
+    hand_eye = commands.add_parser("hand-eye", help="定位云台，采集并求解手眼基准")
+    hand_eye.add_argument(
+        "--pitch",
+        metavar="TICKS|manual",
+        help="输入目标 ticks 或手动摆角度，默认使用行程中点",
+    )
+    hand_eye.add_argument(
+        "--square-mm",
+        type=float,
+        default=21.5,
+        help="4×5 标定板的方格边长，默认 21.5 mm",
+    )
+    hand_eye.add_argument(
+        "--marker-mm", type=float, default=15, help="标定板的 marker 边长，默认 15 mm"
+    )
+    move = commands.add_parser("move-pitch", help="移动云台到指定示教位置")
+    move.add_argument("ticks", type=int)
+    commands.add_parser("map", help="补拍不同俯仰角并拟合转轴")
+    mobile = commands.add_parser("mobile", help="从云台映射生成操作台配置，不驱动设备")
+    mobile.add_argument("near", type=int, help="近抓位置（ticks）")
+    mobile.add_argument("views", type=int, nargs="+", help="其余搜索位置（ticks）")
+    mobile.add_argument("--automatic", action="store_true", help="允许抓取时自动转向和前进，无避障")
+    commands.add_parser("check", help="核对最终配置和当前云台外参")
+    args = parser.parse_args()
+    if args.action == "hand-eye" and not 0 < args.marker_mm < args.square_mm:
+        parser.error("标定板尺寸必须满足 0 < marker 边长 < 方格边长")
+    try:
+        app, prefix = settings()
+        configure_python(app, prefix)
+        calibration = Calibration(
+            app, (args.config or app / "config/grasp_pipeline.yaml").resolve()
+        )
+        operation = {
+            "status": calibration.status,
+            "arm": calibration.arm,
+            "pitch": calibration.teach_pitch,
+            "hand-eye": calibration.capture_hand_eye,
+            "move-pitch": calibration.move_pitch,
+            "map": calibration.map_pitch,
+            "mobile": calibration.mobile,
+            "check": calibration.check,
+        }[args.action]
+        if args.action in ("arm", "pitch", "move-pitch", "hand-eye", "map", "mobile"):
+            with calibration.session_lock():
+                return operation(args) or 0
+        return operation(args) or 0
+    except KeyboardInterrupt:
+        parser.exit(130, "标定已中断，已生成的数据保留。\n")
+    except subprocess.CalledProcessError as error:
+        parser.exit(1, f"标定阶段未完成（退出码 {error.returncode}）。\n")
+    except (ImportError, OSError, ValueError, KeyError, RuntimeError) as error:
+        parser.exit(1, f"标定失败：{error}\n")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

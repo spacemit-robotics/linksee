@@ -30,12 +30,17 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include <poll.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
 
 #include "camera_calibration.h"
 #include "grasp_pipeline.h"
+#ifndef MOCK_EXECUTOR
+#include "executor_device.h"
+#endif
 #ifdef ENABLE_ROS2_VOICE
 #include "voice_command_listener.h"
 #endif
@@ -55,6 +60,7 @@ static std::unique_ptr<VoiceCommandListener> g_voice_listener;
 static std::thread g_local_voice_thread;
 static std::mutex g_pipeline_mutex;
 static volatile std::sig_atomic_t g_shutdown_signal = 0;
+static volatile std::sig_atomic_t g_camera_preview_only = 0;
 
 static bool TriggerVoiceCommand(const std::string& command_text) {
     std::lock_guard<std::mutex> lock(g_pipeline_mutex);
@@ -159,9 +165,13 @@ static void WriteStatusEvent(PipelineState state, const std::string& msg) {
 static void SignalHandler(int sig) {
     if (g_shutdown_signal == 0) {
         g_shutdown_signal = sig;
+        if (g_camera_preview_only) {
+            const char msg[] = "\n[Main] Closing camera preview.\n";
+            (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
+            return;
+        }
         const char msg[] =
-            "\n[Main] Graceful shutdown requested; waiting for the current "
-            "action and returning home. Press Ctrl+C again to force exit.\n";
+            "\n[Main] Graceful shutdown requested. Press Ctrl+C again to force exit.\n";
         const ssize_t written = write(STDERR_FILENO, msg, sizeof(msg) - 1);
         (void)written;
         return;
@@ -185,9 +195,14 @@ static void PrintUsage(const char* prog) {
                 << "  --loop            Auto-loop; Ctrl+C returns home and exits\n"
                 << "  --step            Step mode: pause before each stage\n"
                 << "  --plan-only       Validate perception and arm path without motion\n"
+                << "  --live-view       Serve the camera monitor from the perceptive_grasp launcher\n"
+                << "  --camera-preview  Watch the camera without motion (optional --target overlay)\n"
+                << "  --view-host <ip>  Camera monitor bind address (default: 127.0.0.1)\n"
+                << "  --view-port <n>   Camera monitor HTTP port (default: 8765)\n"
                 << "  --no-enable       Skip startup enable; motion is allowed."
                     " For no motion use --plan-only.\n"
                 << "  --validate-config Validate configuration without initializing hardware\n"
+                << "  --check-camera-pitch Read pitch feedback and print the active extrinsic\n"
                 << "  --remote-host <host>  Override remote_mujoco server host\n"
                 << "  --remote-port <port>  Override remote_mujoco server port\n"
                 << "  --help            Show this help\n";
@@ -459,8 +474,25 @@ static PipelineConfig LoadConfig(const std::string& config_path) {
         }
     }
 
-    perceptive_grasp::LoadCameraCalibration(
-        root, cfg.camera.type, &cfg.planner);
+    const auto camera_node = root["camera"];
+    if (camera_node && camera_node["pitch_calibration"]) {
+        auto path = camera_node["pitch_calibration"].as<std::string>();
+        if (path.empty()) throw std::runtime_error("camera.pitch_calibration requires a file");
+        ResolveConfigPath(fs::path(config_path).parent_path(), &path);
+        cfg.pitch_calibration = perceptive_grasp::LoadCameraPitchCalibration(path, cfg.camera.type);
+        const auto backend = cfg.camera.type == "d435i" ? "realsense" : cfg.camera.type;
+        const auto settings = camera_node[backend];
+        const auto serial = settings ? settings["serial"].as<std::string>("") : "";
+        if ((!serial.empty() && serial != cfg.pitch_calibration->camera_serial) ||
+            (backend == "spacemit_las2" && serial.empty())) {
+            throw std::runtime_error("camera serial does not match the pitch calibration");
+        }
+        if (backend == "realsense") {
+            cfg.camera.realsense.serial = cfg.pitch_calibration->camera_serial;
+        }
+    } else {
+        perceptive_grasp::LoadCameraCalibration(root, cfg.camera.type, &cfg.planner);
+    }
 
     // Grasp strategy
     if (auto g = root["grasp"]) {
@@ -482,13 +514,33 @@ static PipelineConfig LoadConfig(const std::string& config_path) {
             throw std::runtime_error(
                 "grasp.top.grasp_point_x_ratio must be in [0, 1]");
         }
-        cfg.top_position_source = top["position_source"].as<std::string>(
-            cfg.top_position_source);
+        const auto legacy_edges = top["mask_edge_labels"];
+        cfg.top_position_source = top["position_source"].as<std::string>(cfg.top_position_source);
+        if (cfg.top_position_source == "mask_depth" && legacy_edges &&
+            legacy_edges.IsSequence() && legacy_edges.size() > 0) {
+            cfg.top_position_source = "point_cloud_sections";
+        }
+        cfg.geometry.fixed_jaw_sections = cfg.top_position_source == "point_cloud_sections";
+        if (top["fixed_jaw_edge_offset_m"]) {
+            const float offset = top["fixed_jaw_edge_offset_m"].as<float>();
+            if (!std::isfinite(offset) || std::fabs(offset) > 0.005f) {
+                throw std::runtime_error("grasp.top.fixed_jaw_edge_offset_m must be in [-0.005, 0.005]");
+            }
+            cfg.geometry.fixed_jaw_edge_offset_m = offset;
+        }
+        if (top["fixed_jaw_contour_limit_m"]) {
+            const float limit = top["fixed_jaw_contour_limit_m"].as<float>();
+            if (!std::isfinite(limit) || limit < 0.0f || limit > 0.005f) {
+                throw std::runtime_error("grasp.top.fixed_jaw_contour_limit_m must be in [0, 0.005]");
+            }
+            cfg.geometry.fixed_jaw_contour_limit_m = limit;
+        }
         if (cfg.top_position_source != "mask_depth" &&
-            cfg.top_position_source != "projected_geometry_center") {
+            cfg.top_position_source != "projected_geometry_center" &&
+            !cfg.geometry.fixed_jaw_sections) {
             throw std::runtime_error(
-                "grasp.top.position_source must be mask_depth or "
-                "projected_geometry_center");
+                "grasp.top.position_source must be mask_depth, "
+                "projected_geometry_center or point_cloud_sections");
         }
         cfg.orientation.safe_mask_interior =
             top["safe_mask_interior"].as<bool>(
@@ -629,7 +681,9 @@ static PipelineConfig LoadConfig(const std::string& config_path) {
         }
         if (settings.plane_distance_threshold_m <= 0.0f ||
             settings.table_clearance_m < 0.0f ||
+            !std::isfinite(settings.footprint_padding_m) ||
             settings.footprint_padding_m < 0.0f ||
+            !std::isfinite(settings.gripper_max_width_m) ||
             settings.gripper_max_width_m <= 0.0f ||
             settings.side_min_height_m < 0.0f ||
             settings.side_min_height_width_ratio <= 0.0f ||
@@ -868,6 +922,10 @@ static PipelineConfig LoadConfig(const std::string& config_path) {
             for (size_t i = 0; i < pj.size(); i++)
                 cfg.executor.place_joints.push_back(pj[i].as<float>());
         }
+        cfg.executor.verify_place_wrist_by_pose = p["verify_wrist_by_pose"].as<bool>(false);
+        if (cfg.executor.verify_place_wrist_by_pose && cfg.executor.manip_driver != "so101") {
+            throw std::runtime_error("place.verify_wrist_by_pose requires the SO101 executor");
+        }
         cfg.executor.place_release_open =
             p["release_open"].as<float>(cfg.executor.place_release_open);
     }
@@ -1015,6 +1073,14 @@ static PipelineConfig LoadConfig(const std::string& config_path) {
     // Timing between pipeline/executor stages
     if (auto timing = root["timing"]) {
         auto& t = cfg.executor.timing;
+        t.arm_initial_wait_ms = timing["arm_initial_wait_ms"].as<int>(t.arm_initial_wait_ms);
+        t.arm_settle_samples = timing["arm_settle_samples"].as<int>(t.arm_settle_samples);
+        if (t.arm_initial_wait_ms < 0 || t.arm_initial_wait_ms > 200) {
+            throw std::runtime_error("timing.arm_initial_wait_ms must be in [0, 200]");
+        }
+        if (t.arm_settle_samples < 3 || t.arm_settle_samples > 10) {
+            throw std::runtime_error("timing.arm_settle_samples must be in [3, 10]");
+        }
         t.observe_settle_ms =
             timing["observe_settle_ms"].as<int>(t.observe_settle_ms);
         t.observe_gripper_close_wait_ms =
@@ -1184,7 +1250,222 @@ static PipelineConfig LoadConfig(const std::string& config_path) {
             "mobile_base odometry thresholds must be non-negative");
     }
 
+    if (const auto pickup = root["mobile_pickup"]; pickup && pickup["enabled"].as<bool>(false)) {
+        auto& settings = cfg.mobile_pickup;
+        settings.enabled = true;
+        cfg.executor.fast_cycle = pickup["fast_cycle"].as<bool>(false);
+        if (cfg.executor.fast_cycle &&
+            (!(cfg.executor.move_speed > 0.0f && cfg.executor.move_speed <= 1.0f) ||
+            !(cfg.executor.line_speed > 0.0f && cfg.executor.line_speed <= 1.0f))) {
+            throw std::runtime_error("fast_cycle requires move_speed and line_speed in (0, 1]");
+        }
+        settings.direct_top_grasp = pickup["direct_top_grasp"].as<bool>(false);
+        cfg.camera.realsense.require_fresh_depth = true;
+        const auto approach_mode = pickup["approach_mode"].as<std::string>("scan");
+        if (approach_mode == "supervised") {
+            settings.approach_mode = perceptive_grasp::PickupApproachMode::Supervised;
+        } else if (approach_mode == "automatic") {
+            settings.approach_mode = perceptive_grasp::PickupApproachMode::Automatic;
+        } else if (approach_mode != "scan") {
+            throw std::runtime_error("mobile_pickup.approach_mode must be scan, supervised or automatic");
+        }
+        settings.travel_limit_from_target = pickup["travel_limit_from_target"].as<bool>(false);
+        settings.auto_turn = pickup["auto_turn"].as<bool>(false);
+        if (pickup["turn_speed"]) {
+            const float speed = pickup["turn_speed"].as<float>();
+            if (!std::isfinite(speed) || speed <= 0.0f) {
+                throw std::runtime_error("mobile_pickup.turn_speed must be finite and positive");
+            }
+            settings.turn_speed = speed;
+        }
+        if (settings.auto_turn && settings.approach_mode != perceptive_grasp::PickupApproachMode::Automatic) {
+            throw std::runtime_error("mobile_pickup.auto_turn requires automatic approach mode");
+        }
+        if (settings.travel_limit_from_target &&
+            settings.approach_mode != perceptive_grasp::PickupApproachMode::Automatic) {
+            throw std::runtime_error("mobile_pickup.travel_limit_from_target requires automatic approach mode");
+        }
+        settings.initial_braking_travel_m = pickup["initial_braking_travel_m"].as<float>(0.0f);
+        if (!std::isfinite(settings.initial_braking_travel_m) || settings.initial_braking_travel_m < 0.0f) {
+            throw std::runtime_error("mobile_pickup.initial_braking_travel_m must be finite and non-negative");
+        }
+        settings.stationary_recheck_margin_m =
+            pickup["stationary_recheck_margin_m"].as<float>(0.0f);
+        if (!std::isfinite(settings.stationary_recheck_margin_m) ||
+            settings.stationary_recheck_margin_m < 0.0f ||
+            settings.stationary_recheck_margin_m > cfg.mobile_base.x_tolerance) {
+            throw std::runtime_error(
+                "mobile_pickup.stationary_recheck_margin_m must be between zero and mobile_base.x_tolerance");
+        }
+        settings.search_ticks = pickup["search_ticks"].as<std::vector<int>>();
+        settings.near_ticks = pickup["near_ticks"].as<int>();
+        if (!cfg.pitch_calibration || settings.search_ticks.size() < 2 ||
+            settings.search_ticks.size() > 8 ||
+            std::find(settings.search_ticks.begin(), settings.search_ticks.end(),
+                        settings.near_ticks) == settings.search_ticks.end() ||
+            cfg.executor.manip_driver != "so101") {
+            throw std::runtime_error("mobile_pickup requires real hardware, pitch calibration, "
+                                    "2–8 search views and near_ticks in search_ticks");
+        }
+        const auto& calibration = *cfg.pitch_calibration;
+        std::vector<int> checked;
+        for (const int view : settings.search_ticks) {
+            const int margin = perceptive_grasp::kPickupPitchToleranceTicks;
+            if (view < calibration.min_ticks + margin || view > calibration.max_ticks - margin ||
+                std::any_of(checked.begin(), checked.end(), [view, margin](int previous) {
+                    return std::abs(view - previous) <= 2 * margin;
+                })) {
+                throw std::runtime_error("mobile_pickup search views must be separated and inside calibrated travel");
+            }
+            checked.push_back(view);
+        }
+        if (cfg.mobile_base.enabled && cfg.mobile_base.driver != "drv_uart_esp32") {
+            throw std::runtime_error("mobile_pickup requires mobile_base.driver=drv_uart_esp32");
+        }
+        if (cfg.mobile_base.enabled &&
+            settings.approach_mode == perceptive_grasp::PickupApproachMode::Scan) {
+            const auto scan = pickup["scan"];
+            if (!scan || !perceptive_grasp::PickupScanGuard::Supported()) {
+                throw std::runtime_error("mobile_pickup scan mode requires scan configuration "
+                                        "and -DENABLE_PICKUP_ROS_SCAN=ON");
+            }
+            settings.scan_topic = scan["topic"].as<std::string>();
+            settings.scan_frame = scan["frame"].as<std::string>();
+            settings.scan_half_width_m = scan["half_width_m"].as<float>();
+            settings.scan_front_margin_m = scan["front_margin_m"].as<float>();
+            if (settings.scan_topic.empty() || settings.scan_frame.empty() ||
+                !(settings.scan_half_width_m >= 0.10f && settings.scan_half_width_m <= 0.6f) ||
+                !(settings.scan_front_margin_m >= 0.15f && settings.scan_front_margin_m <= 0.8f)) {
+                throw std::runtime_error("invalid mobile_pickup.scan geometry or topic");
+            }
+        }
+    }
+
+    if (cfg.pitch_calibration) {
+        if (cfg.pitch_calibration->base_frame != cfg.executor.base_link) {
+            throw std::runtime_error(
+                "pitch calibration base frame does not match manipulator.base_link");
+        }
+        const auto pitch_port = fs::weakly_canonical(cfg.pitch_calibration->port);
+        const auto separate = [&](const std::string& port) {
+            if (!port.empty() && fs::weakly_canonical(port) == pitch_port) {
+                throw std::runtime_error("camera pitch requires a dedicated serial port");
+            }
+        };
+        separate(cfg.mobile_base.dev_path);
+        const auto device = YAML::LoadFile(cfg.executor.device_plan)["device"];
+        if (!device || !device.IsMap()) {
+            throw std::runtime_error("camera pitch requires a valid manipulator.device_plan");
+        }
+        for (const auto& role : {device, device["arm"], device["effector"]}) {
+            if (role && role["options"]) {
+                const auto port = role["options"]["port"].as<std::string>("");
+                separate(port);
+                if (cfg.mobile_base.enabled && !port.empty() &&
+                    fs::weakly_canonical(port) == fs::weakly_canonical(cfg.mobile_base.dev_path)) {
+                    throw std::runtime_error("mobile base and manipulator require separate serial ports");
+                }
+            }
+        }
+    }
     return cfg;
+}
+
+static void ResolvePipelinePaths(PipelineConfig& cfg, const std::string& config_path) {
+    // 解析相对路径: 以配置文件所在目录为基准
+    fs::path config_dir = fs::path(config_path).parent_path();
+    if (config_dir.empty()) config_dir = ".";
+
+    ResolveConfigPath(config_dir, &cfg.executor.urdf_path);
+    ResolveConfigPath(config_dir, &cfg.detector.config_path);
+    ResolveConfigPath(config_dir, &cfg.debug_output_dir);
+    ResolveConfigPath(config_dir, &cfg.camera.spacemit_las2.model_path);
+    ResolveConfigPath(config_dir, &cfg.camera.spacemit_las2.calib_path);
+    ResolveConfigPath(config_dir, &cfg.executor.mujoco.device_plan);
+    cfg.camera.mujoco.device_plan = cfg.executor.mujoco.device_plan;
+}
+
+// A console child owns its hardware until its CLI shutdown or verified brake completes.
+static bool ConsoleConnected() {
+    struct pollfd control = {STDIN_FILENO, POLLIN, 0};
+    return !g_shutdown_signal && poll(&control, 1, 0) == 0;
+}
+
+// The console and core share CLOCK_MONOTONIC. Buffered permits retain their original expiry.
+static bool ReadDrivePermit(int64_t& expires_ns) {
+    timespec now{};
+    if (g_shutdown_signal || clock_gettime(CLOCK_MONOTONIC, &now) != 0) return false;
+    const int64_t current = static_cast<int64_t>(now.tv_sec) * 1000000000 + now.tv_nsec;
+    if (expires_ns && expires_ns <= current) return false;
+    struct pollfd input = {STDIN_FILENO, POLLIN, 0};
+    for (;;) {
+        const int ready = poll(&input, 1, 0);
+        if (ready == 0) break;
+        int64_t next = 0;
+        if (ready < 0 || input.revents != POLLIN ||
+            read(STDIN_FILENO, &next, sizeof(next)) != sizeof(next) ||
+            next <= expires_ns || next > current + 500000000) return false;
+        expires_ns = next;
+    }
+    return expires_ns > current;
+}
+
+static int RunConsoleBaseStep(const PipelineConfig& cfg, const std::string& direction, bool held) {
+#ifdef MOCK_EXECUTOR
+    (void)cfg;
+    (void)direction;
+    (void)held;
+    throw std::runtime_error("manual chassis motion requires the hardware executor");
+#else
+    using perceptive_grasp::PickupApproachMode;
+    using perceptive_grasp::MobileBaseAlignmentCommand;
+    using perceptive_grasp::ExecutorDevice;
+    using perceptive_grasp::MobileBaseController;
+    using perceptive_grasp::GraspResult;
+    if (!cfg.mobile_base.enabled || !cfg.mobile_pickup.enabled ||
+        cfg.mobile_pickup.approach_mode != PickupApproachMode::Automatic) {
+        throw std::runtime_error("manual base steps require the automatic mobile pickup profile");
+    }
+    for (const float limit : {cfg.mobile_base.linear_speed, cfg.mobile_base.max_speed,
+                                cfg.mobile_base.max_step_m, cfg.mobile_base.angular_speed,
+                                cfg.mobile_base.max_angular}) {
+        if (!std::isfinite(limit) || limit <= 0.0f) throw std::runtime_error("invalid chassis speed or travel limit");
+    }
+    if (cfg.mobile_base.max_cmd_duration_ms <= 0) throw std::runtime_error("invalid chassis step duration");
+    MobileBaseAlignmentCommand step;
+    step.reason = "operator " + direction;
+    step.duration_ms = std::min(350, cfg.mobile_base.max_cmd_duration_ms);
+    if (direction == "forward" || direction == "reverse") {
+        step.type = MobileBaseAlignmentCommand::Type::DRIVE;
+        const float speed = std::min({0.10f, cfg.mobile_base.linear_speed, cfg.mobile_base.max_speed,
+                                    cfg.mobile_base.max_step_m / 0.35f});
+        step.linear_x = direction == "forward" ? speed : -speed;
+    } else if (direction == "left" || direction == "right") {
+        step.type = MobileBaseAlignmentCommand::Type::ROTATE;
+        const float speed = std::min(cfg.mobile_base.angular_speed, cfg.mobile_base.max_angular);
+        step.angular_z = direction == "left" ? speed : -speed;
+    } else {
+        throw std::runtime_error("unknown base direction");
+    }
+    auto arm = ExecutorDevice::Create(cfg.executor.device_plan);
+    arm->Connect();  // Read-only ownership; no torque or arm motion request.
+    const std::string blocker = arm->PickupDriveBlocker();
+    if (!blocker.empty()) throw std::runtime_error(blocker);
+    MobileBaseController base(cfg.mobile_base);
+    if ((!held && !ConsoleConnected()) || !base.Init()) throw std::runtime_error("chassis unavailable or cancelled");
+    int64_t expires_ns = 0;
+    const auto result = held
+        ? base.Execute(step, [] { return !g_shutdown_signal; }, 800,
+                        [&expires_ns] { return ReadDrivePermit(expires_ns); })
+        : base.Execute(step, ConsoleConnected, 800);
+    const auto report = base.LastMotionReport();
+    if (result != GraspResult::SUCCESS || !report.odometry_available || (!held && !report.motion_confirmed)) {
+        throw std::runtime_error(report.detail.empty() ? "chassis motion unconfirmed" : report.detail);
+    }
+    std::cout << "result=SUCCESS forward_m=" << report.forward_m
+                << " yaw_rad=" << report.yaw_rad << std::endl;
+    return 0;
+#endif
 }
 
 int main(int argc, char* argv[]) {
@@ -1202,6 +1483,12 @@ int main(int argc, char* argv[]) {
     bool voice_stdin = false;
     bool status_stdout = false;
     bool validate_config_only = false;
+    bool check_camera_pitch = false;
+    bool camera_preview_only = false;
+    bool console_task = false;
+    bool console_standby = false;
+    std::string console_base_step;
+    bool console_base_hold = false;
     std::string remote_host;
     int remote_port = 0;
 
@@ -1234,8 +1521,27 @@ int main(int argc, char* argv[]) {
             step_mode = true;
         } else if (arg == "--plan-only") {
             plan_only = true;
+        } else if (arg == "--console-standby") {
+            console_standby = true;
+        } else if (arg == "--console-task") {
+            console_task = true;
+        } else if ((arg == "--console-base-step" || arg == "--console-base-hold") && i + 1 < argc) {
+            if (!console_base_step.empty()) {
+                std::cerr << "Error: choose one chassis control mode" << std::endl;
+                return 1;
+            }
+            console_base_hold = arg == "--console-base-hold";
+            console_base_step = argv[++i];
+            if (console_base_step.empty()) {
+                std::cerr << "Error: missing chassis direction" << std::endl;
+                return 1;
+            }
+        } else if (arg == "--camera-preview") {
+            camera_preview_only = true;
         } else if (arg == "--no-enable") {
             no_enable = true;
+        } else if (arg == "--check-camera-pitch") {
+            check_camera_pitch = true;
         } else if (arg == "--validate-config") {
             validate_config_only = true;
         } else if (arg == "--remote-host" && i + 1 < argc) {
@@ -1265,6 +1571,19 @@ int main(int argc, char* argv[]) {
                     "both read from stdin." << std::endl;
         return 1;
     }
+    if (camera_preview_only && (!voice_command.empty() ||
+        voice_stdin || voice_mode || tts_mode || auto_loop || step_mode ||
+        plan_only || check_camera_pitch || validate_config_only)) {
+        std::cerr << "Error: --camera-preview is a camera-only mode. "
+                    "Use --live-view to monitor a grasp task." << std::endl;
+        return 1;
+    }
+    const char* camera_view_directory = std::getenv("PERCEPTIVE_GRASP_VIEW_DIR");
+    if (camera_preview_only && (!camera_view_directory || !*camera_view_directory)) {
+        std::cerr << "Error: start --camera-preview with the perceptive_grasp launcher." << std::endl;
+        return 1;
+    }
+    g_camera_preview_only = camera_preview_only;
 
     // 注册信号处理
     signal(SIGINT, SignalHandler);
@@ -1290,11 +1609,28 @@ int main(int argc, char* argv[]) {
     }
     if (step_mode) std::cout << "Mode: step (pause before each stage)" << std::endl;
     if (plan_only) std::cout << "Mode: plan-only (no motion commands)" << std::endl;
+    if (camera_preview_only) std::cout << "Mode: camera preview (no motion commands)" << std::endl;
     if (no_enable) {
         std::cout << "Mode: startup torque enable skipped "
             "(motion still allowed unless plan-only)\n";
     }
     std::cout << std::endl;
+
+    if (console_standby || console_task || !console_base_step.empty()) {
+        struct stat input = {};
+        std::string permit;
+        if (auto_loop || voice_mode || voice_stdin || tts_mode || !voice_command.empty() ||
+            check_camera_pitch || validate_config_only || camera_preview_only || step_mode ||
+            (console_standby && (console_task || !console_base_step.empty() || plan_only ||
+                                !camera_view_directory || !*camera_view_directory)) ||
+            (console_task && (target_name.empty() || !console_base_step.empty())) ||
+            (!console_base_step.empty() && (plan_only || !target_name.empty())) ||
+            fstat(STDIN_FILENO, &input) || !S_ISFIFO(input.st_mode) ||
+            (!console_standby && !console_base_hold && (!std::getline(std::cin, permit) || permit != "run" || !ConsoleConnected()))) {
+            std::cerr << "Error: console command requires a live operator session" << std::endl;
+            return 1;
+        }
+    }
 
     // 加载配置
     PipelineConfig cfg;
@@ -1304,12 +1640,34 @@ int main(int argc, char* argv[]) {
         std::cerr << "Error loading config: " << e.what() << std::endl;
         return 1;
     }
+    if (!console_base_step.empty()) {
+        try {
+            return RunConsoleBaseStep(cfg, console_base_step, console_base_hold);
+        } catch (const std::exception& e) {
+            std::cerr << "message=" << e.what() << std::endl;
+            return 1;
+        }
+    }
+    if (console_standby && (cfg.camera.type != "realsense" ||
+                            cfg.executor.manip_driver != "so101" || !cfg.executor.fast_cycle)) {
+        std::cerr << "Error: standby requires RealSense, SO101 and fast_cycle" << std::endl;
+        return 1;
+    }
+    cfg.console_standby = console_standby;
+    cfg.console_task = console_task;
     cfg.auto_loop = auto_loop;
     cfg.step_mode = step_mode;
     cfg.plan_only = plan_only;
+    cfg.camera_preview_only = camera_preview_only;
+    if (camera_preview_only || console_standby) cfg.camera_preview_target = target_name;
+    if (camera_view_directory) cfg.camera_view_directory = camera_view_directory;
     // A planning-only run never moves, so it must not take torque either.
     if (no_enable || plan_only) cfg.executor.enable_on_start = false;
     if (plan_only) cfg.mobile_base.enabled = false;
+    if (camera_preview_only) {
+        cfg.executor.enable_on_start = false;
+        cfg.mobile_base.enabled = false;
+    }
     cfg.voice.enabled = voice_mode || voice_stdin;
     if (tts_mode || status_stdout) cfg.voice.tts_enabled = true;
     if (!voice_topic.empty()) cfg.voice.input_topic = voice_topic;
@@ -1328,21 +1686,34 @@ int main(int argc, char* argv[]) {
         cfg.auto_loop = false;
     }
 
-    // 解析相对路径: 以配置文件所在目录为基准
-    fs::path config_dir = fs::path(config_path).parent_path();
-    if (config_dir.empty()) config_dir = ".";
-
-    ResolveConfigPath(config_dir, &cfg.executor.urdf_path);
-    ResolveConfigPath(config_dir, &cfg.detector.config_path);
-    ResolveConfigPath(config_dir, &cfg.debug_output_dir);
-    ResolveConfigPath(config_dir, &cfg.camera.spacemit_las2.model_path);
-    ResolveConfigPath(config_dir, &cfg.camera.spacemit_las2.calib_path);
-    ResolveConfigPath(config_dir, &cfg.executor.mujoco.device_plan);
-    cfg.camera.mujoco.device_plan = cfg.executor.mujoco.device_plan;
+    ResolvePipelinePaths(cfg, config_path);
 
     if (validate_config_only) {
         std::cout << "[Config] valid" << std::endl;
         return 0;
+    }
+    if (check_camera_pitch) {
+        try {
+            if (!cfg.pitch_calibration) {
+                throw std::runtime_error("camera.pitch_calibration is not configured");
+            }
+            perceptive_grasp::CameraPitchReader reader(*cfg.pitch_calibration);
+            const int ticks = reader.StationaryTicks();
+            std::cout << "[CameraPitch] ticks=" << ticks << " T_base_camera="
+                        << cfg.pitch_calibration->At(ticks) << std::endl;
+            return 0;
+        } catch (const std::exception& e) {
+            std::cerr << "[CameraPitch] " << e.what() << std::endl;
+            return 1;
+        }
+    }
+
+    if (cfg.mobile_pickup.enabled && cfg.mobile_base.enabled &&
+        cfg.mobile_pickup.approach_mode == perceptive_grasp::PickupApproachMode::Supervised &&
+        (voice_stdin || !isatty(STDIN_FILENO))) {
+        std::cerr << "Supervised pickup requires a terminal for chassis confirmations; "
+                    "--voice-stdin is unavailable in this mode." << std::endl;
+        return 1;
     }
 
     // 创建并初始化 Pipeline
@@ -1418,13 +1789,61 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    if (console_standby) {
+        // EOF cancels standby and active tasks alike. Only the operator console
+        // opts into reuse. Ordinary plan/grasp requests remain single-shot.
+        int status = 1;
+        try {
+            while (!g_shutdown_signal) {
+                g_pipeline->Run([] { return !ConsoleConnected(); });
+                std::string request;
+                if (g_shutdown_signal || !std::getline(std::cin, request) || !ConsoleConnected()) break;
+                const bool reuse = request.rfind("reuse ", 0) == 0;
+                if (reuse) request.erase(0, 6);
+                const auto split = request.find(' ');
+                const auto operation = request.substr(0, split);
+                if ((operation != "plan" && operation != "grasp") ||
+                    split == std::string::npos || split + 1 >= request.size()) break;
+
+                auto task = LoadConfig(config_path);
+                ResolvePipelinePaths(task, config_path);
+                task.console_task = true;
+                task.camera_view_directory = camera_view_directory;
+                task.voice.enabled = false;
+                task.plan_only = operation == "plan";
+                if (task.plan_only || no_enable) task.executor.enable_on_start = false;
+                if (task.plan_only) task.mobile_base.enabled = false;
+                if (!ConsoleConnected() || !g_pipeline->StartConsoleTask(task) ||
+                    !ConsoleConnected() || !g_pipeline->TriggerGrasp(request.substr(split + 1))) break;
+                g_pipeline->Run([] { return !ConsoleConnected(); });
+                if (g_pipeline->GetState() != PipelineState::DONE || !ConsoleConnected()) break;
+                if (!reuse) {
+                    status = 0;
+                    break;
+                }
+                auto preview = g_pipeline->TakeConsolePreview(cfg);
+                if (!preview) break;
+                g_pipeline = std::move(preview);
+                std::cout << "\n[Main] Console preview ready" << std::endl;
+            }
+        } catch (const std::exception& error) {
+            std::cerr << "Error running console task: " << error.what() << std::endl;
+        }
+        CleanupRuntime();
+        return status;
+    }
+    if (console_task && !ConsoleConnected()) {
+        CleanupRuntime();
+        return 1;
+    }
+
     // 触发抓取
     if (!voice_command.empty()) {
         if (!TriggerVoiceCommand(voice_command)) {
             std::cerr << "Failed to trigger voice command." << std::endl;
             return 1;
         }
-    } else if (!target_name.empty()) {
+    } else if (!target_name.empty() && !cfg.camera_preview_only) {
         g_pipeline->TriggerGrasp(target_name);
     } else if (cfg.voice.enabled) {
         if (voice_stdin) {
@@ -1433,13 +1852,13 @@ int main(int argc, char* argv[]) {
             std::cout << "[Voice] Waiting for command on topic: "
                         << cfg.voice.input_topic << std::endl;
         }
-    } else if (target_name.empty()) {
+    } else if (!cfg.camera_preview_only) {
         g_pipeline->TriggerGrasp();
     }
 
     // 主循环
-    g_pipeline->Run([]() {
-        return g_shutdown_signal != 0;
+    g_pipeline->Run([console_task]() {
+        return g_shutdown_signal != 0 || (console_task && !ConsoleConnected());
     });
     const int exit_code = g_pipeline->GetState() == PipelineState::ERROR
         ? 1

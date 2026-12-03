@@ -245,6 +245,24 @@ int main() {
         std::remove(collision_urdf_path.c_str());
         return 1;
     }
+    // SO101 mobile pickup. Check the full folded-to-observation sweep against
+    // the workspace floor, including the gripper at the edge of the footprint.
+    SupportPlane workspace;
+    workspace.valid = workspace.bounds_valid = true;
+    workspace.max_x = 0.50f;
+    workspace.min_y = -0.30f;
+    workspace.max_y = 0.30f;
+    const std::vector<float> home{1.546f, -1.765f, 1.400f, 1.093f, 0.186f};
+    const std::vector<float> observe{1.544f, -0.067f, 0.101f, 1.382f, 0.188f};
+    const std::vector<float> folded_low{1.541f, -0.361f, 1.282f, 1.073f, 0.177f};
+    const auto coordinated = production_safety.CheckPath(home, observe, workspace, 0.005f, 0.01f);
+    const auto low = production_safety.CheckPath(folded_low, home, workspace, 0.005f, 0.01f);
+    if (!coordinated.safe || low.safe || low.sample_index != 0 || low.link_name != "gripper_link") {
+        std::cerr << "unexpected SO101 transit clearance: " << coordinated.detail
+                    << " / " << low.detail << std::endl;
+        return 1;
+    }
+
     SupportPlane production_plane;
     production_plane.valid = true;
     production_plane.bounds_valid = true;

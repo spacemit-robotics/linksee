@@ -25,7 +25,7 @@ struct chassis_ops {
     int (*stop)(struct chassis_dev *dev);
     int (*set_velocity)(struct chassis_dev *dev, const chassis_velocity_t *vel);
     void (*tick)(struct chassis_dev *dev, float dt_s);
-    void (*brake)(struct chassis_dev *dev);
+    int (*brake)(struct chassis_dev *dev);
     void (*relax)(struct chassis_dev *dev);
     void (*free)(struct chassis_dev *dev);
 };
@@ -48,6 +48,7 @@ struct chassis_dev {
     /* Odometry state (updated by driver thread) */
     chassis_velocity_t cur_vel;
     chassis_pose_t cur_pose;
+    uint64_t odom_feedback_ns;
     pthread_mutex_t odom_lock;
 
     /* Runtime state */

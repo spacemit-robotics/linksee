@@ -74,10 +74,9 @@ class CameraBackendSourceTest(unittest.TestCase):
         self.assertIn("  spacemit_las2:\n    T_base_camera:", self.config)
 
     def test_hand_eye_calibration_matches_selected_camera_backend(self):
-        self.assertIn(
-            "LoadCameraCalibration(\n"
-            "        root, cfg.camera.type, &cfg.planner)",
+        self.assertRegex(
             self.main,
+            r"LoadCameraCalibration\(\s*root, cfg\.camera\.type, &cfg\.planner\)",
         )
         self.assertIn("calibration[backend]", self.camera_calibration)
         self.assertIn(
@@ -110,6 +109,25 @@ class CameraBackendSourceTest(unittest.TestCase):
             "camera.spacemit_las2 configuration is required", self.main
         )
 
+    def test_dynamic_camera_pitch_feedback_is_checked_before_arm_enable(self):
+        init = self.pipeline.split("bool GraspPipeline::Init()", 1)[1].split(
+            "bool GraspPipeline::TriggerGrasp()", 1)[0]
+        preview_end = init.index("if (config_.camera_preview_only) return")
+        pitch_check = init.index("reader.StationaryTicks()")
+        executor_init = init.index("!executor_->Init()")
+        self.assertLess(preview_end, pitch_check)
+        self.assertLess(pitch_check, executor_init)
+        self.assertIn('log.failure("camera_pitch");\n            return false;',
+                      init[pitch_check:executor_init])
+
+    def test_successful_single_grasp_does_not_enter_persistent_camera_preview(self):
+        run = self.pipeline.split("void GraspPipeline::Run(", 1)[1].split(
+            "void GraspPipeline::SpinOnce", 1)[0]
+        self.assertIn('RunCameraOnly(external_shutdown_requested, "CAMERA");', run)
+        self.assertIn("!config_.auto_loop && !config_.voice.enabled", run)
+        self.assertIn("const bool keep_camera_open = config_.plan_only || s == PipelineState::ERROR;", run)
+        self.assertIn("if (keep_camera_open && camera_view_", run)
+
     def test_release_config_exposes_runtime_inference_settings(self):
         self.assertIn("core_count: 1", self.config)
         self.assertIn('core_affinity: "8"', self.config)
@@ -138,6 +156,21 @@ class CameraBackendSourceTest(unittest.TestCase):
         self.assertIn("CreateStereoCamera(config_.camera)", self.pipeline)
         self.assertNotIn("std::make_unique<DepthCamera>", self.pipeline)
         self.assertIn("FlushCameraAfterMotion", self.pipeline)
+
+    def test_mobile_pickup_rejects_frozen_depth_even_when_color_advances(self):
+        self.assertIn("cfg.camera.realsense.require_fresh_depth = true", self.main)
+        convert = self.depth_cpp.split("bool DepthCamera::ConvertFrames", 1)[1].split(
+            "int DepthCamera::DiscardQueuedFrames", 1)[0]
+        self.assertIn("source_depth.get_frame_number()", convert)
+        self.assertLess(convert.index("depth_number <= *last_depth_number_"),
+                        convert.index("++last_frame_id_"))
+        self.assertLess(convert.index("std::memcmp(last_depth_pixels_"),
+                        convert.index("++last_frame_id_"))
+        get_frames = self.depth_cpp.split("bool DepthCamera::GetFrames", 1)[1].split(
+            "bool DepthCamera::WaitForFreshFrames", 1)[0]
+        self.assertLess(get_frames.index("if (depth_recovery_attempted_) return false"),
+                        get_frames.index("pipeline_.stop()"))
+        self.assertIn("return WaitForFreshFrames(color_frame, depth_frame)", get_frames)
 
     def test_factory_preserves_realsense_and_exposes_las2(self):
         self.assertIn("class StereoCamera", self.stereo_h)

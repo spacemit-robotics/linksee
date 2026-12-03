@@ -87,8 +87,9 @@ void GraspExecutor::CaptureEmptyClosedPosition() {
             }
             if (!moving) samples.push_back(sample);
         }
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(interval_ms));
+        if (!config_.fast_cycle || index + 1 < sample_count) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
+        }
     }
 
     gripper_baseline_ = EstimateGripperBaseline(samples);
@@ -222,8 +223,6 @@ GraspResult GraspExecutor::CheckGripperHolding(
         evidence = EvaluateGripperHolding(
             samples, gripper_baseline_, holding_config);
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(
-            config_.timing.grasp_check_interval_ms));
         if (evidence.result == GripperHoldingResult::HOLDING) {
             break;
         }
@@ -231,6 +230,8 @@ GraspResult GraspExecutor::CheckGripperHolding(
             evidence.result == GripperHoldingResult::EMPTY) {
             break;
         }
+        std::this_thread::sleep_for(std::chrono::milliseconds(
+            config_.timing.grasp_check_interval_ms));
     }
 
     diagnostics_.gripper_check.phase = phase;

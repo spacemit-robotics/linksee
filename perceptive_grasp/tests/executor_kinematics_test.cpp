@@ -107,6 +107,30 @@ int main() {
     assert(solver.Count() == 5);  // The moving jaw is outside the selected TCP chain.
     for (const auto& reference : kReferences) CheckReference(solver, reference);
 
+    const std::vector<float> place{-1.5f, -0.122f, 0.101f, 1.383f, 0.33f};
+    const std::vector<float> settled{-1.489092f, -0.097432f, 0.102035f, 1.375550f, 0.464143f};
+    std::string why;
+    const auto matches = [&](const std::vector<float>& joints) {
+        return solver.MatchesSo101PlacePose(joints, place, 0.08f, why);
+    };
+    assert(matches(place));
+    assert(matches(settled));  // Measured SO101 TCP offset 5.3 mm, orientation 7.15 degrees.
+    std::cout << "settled place: " << why << '\n';
+    auto offset = place;
+    offset[0] += 0.075f;  // Shoulder inside its own tolerance, TCP outside the release region.
+    assert(!matches(offset) && why.find("tip_error_m=") != std::string::npos);
+    offset = place;
+    offset[4] += 0.145f;  // Wrist inside its joint allowance, orientation outside 8 degrees.
+    assert(!matches(offset) && why.find("tip_angle_rad=") != std::string::npos);
+    offset[4] += 0.01f;
+    assert(!matches(offset) && why.find("wrist_roll error_rad=") != std::string::npos);
+    offset = place;
+    offset[1] += 0.09f;
+    assert(!matches(offset) && why.find("shoulder_lift error_rad=") != std::string::npos);
+    offset[1] = std::numeric_limits<float>::quiet_NaN();
+    assert(!matches(offset));
+    assert(!matches({}));
+
     PlanningJoints zero;
     zero.count = 5;
     PlanningPose target{};

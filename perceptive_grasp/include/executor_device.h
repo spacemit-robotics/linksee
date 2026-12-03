@@ -45,6 +45,8 @@ public:
     /// Fresh read-only feedback; invalid samples latch and hold only previously accepted targets.
     spacemit::manipulation::ArmState ReadArm();
     spacemit::manipulation::EffectorState ReadGripper();
+    /// Return the first condition blocking chassis motion, or an empty string when ready.
+    std::string PickupDriveBlocker();
     /// Retarget through the public target-following capability, preserving application pacing.
     void FollowArm(const std::vector<float>& joints, double speed_scale);
     void FollowGripper(double position, double duration_s);

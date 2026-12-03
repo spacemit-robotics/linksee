@@ -15,6 +15,10 @@
 #include <string>
 #include <thread>
 #include <chrono>
+#include <atomic>
+#include <cerrno>
+#include <poll.h>
+#include <unistd.h>
 
 #include <yaml-cpp/yaml.h>
 
@@ -81,6 +85,39 @@ static void ComputeTopDownQuat(float yaw_deg, float& qw, float& qx, float& qy, f
     qz = a1*d2 + b1*c2 - c1*b2 + d1*a2;
 }
 
+// The console owns the pipe. EOF revokes an ongoing recovery even if the web process exits.
+class RecoveryWatch {
+public:
+    explicit RecoveryWatch(GraspExecutor& executor) : executor_(executor) {}
+    bool Start() {
+        std::string permission;
+        if (!std::getline(std::cin, permission) || permission != "run" || Closed(0)) return false;
+        worker_ = std::thread([this]() {
+            while (!finished_) {
+                if (Closed(50)) {
+                    executor_.EmergencyStop();
+                    return;
+                }
+            }
+        });
+        return true;
+    }
+    ~RecoveryWatch() {
+        finished_ = true;
+        if (worker_.joinable()) worker_.join();
+    }
+private:
+    static bool Closed(int timeout_ms) {
+        pollfd fd{STDIN_FILENO, POLLIN, 0};
+        int result;
+        do { result = poll(&fd, 1, timeout_ms); } while (result < 0 && errno == EINTR);
+        return result != 0;
+    }
+    GraspExecutor& executor_;
+    std::atomic<bool> finished_{false};
+    std::thread worker_;
+};
+
 struct DebugExecuteSafeAppConfig {
     std::string config_path;
     Pose3D pre_grasp_pose{};
@@ -92,6 +129,9 @@ struct DebugExecuteSafeAppConfig {
     bool has_joints = false;    // --joints 模式: 直接指定5个关节角
     bool place_cycle = false;   // --place-cycle 模式: place -> home
     bool recover_held_object = false;
+    bool at_place = false;
+    bool console_home = false;
+    bool supervised = false;
     bool has_support_plane = false;
     SupportPlane support_plane;
     std::vector<float> target_joints;
@@ -135,6 +175,7 @@ static void PrintUsage(const char* prog) {
                 << "  --dwell-ms N          Hold after each pose in milliseconds (default: 2000)\n"
                 << "  --wait-done-ms N      Max wait for motion completion in ms (default: 15000)\n"
                 << "  --safe-move-speed S   Joint move speed for step 3 (default: 0.2)\n"
+                << "  --at-place             For held-object recovery: verify current place pose before opening in place\n"
                 << "  --support-plane nx ny nz d minx maxx miny maxy\n"
                 << "                         Use a measured bounded support plane\n"
                 << "  --yes                 Skip confirmation prompts\n"
@@ -185,6 +226,17 @@ static DebugExecuteSafeAppConfig ParseArgs(int argc, char* argv[]) {
             }
         } else if (arg == "--place-cycle") {
             cfg.place_cycle = true;
+        } else if (arg == "--console-recovery" && i + 1 < argc) {
+            const std::string mode = argv[++i];
+            if (mode != "home" && mode != "at-place" && mode != "place-home") {
+                throw std::runtime_error("invalid console recovery");
+            }
+            cfg.supervised = cfg.auto_yes = true;
+            cfg.console_home = mode == "home";
+            cfg.recover_held_object = mode != "home";
+            cfg.at_place = mode == "at-place";
+        } else if (arg == "--at-place") {
+            cfg.at_place = true;
         } else if (arg == "--recover-held-object") {
             cfg.recover_held_object = true;
         } else if (arg == "--support-plane" && i + 8 < argc) {
@@ -290,6 +342,16 @@ static ExecutorConfig LoadExecutorConfig(const std::string& config_path) {
                 }
             }
         }
+        if (auto ca = m["collision_avoidance"]) {
+            auto& guard = cfg.collision_avoidance;
+            guard.enabled = ca["enabled"].as<bool>(guard.enabled);
+            if (auto zone = ca["base_danger_zone"]; zone && zone.size() >= 2) {
+                guard.base_danger_min = zone[0].as<float>();
+                guard.base_danger_max = zone[1].as<float>();
+            }
+            guard.shoulder_threshold = ca["shoulder_threshold"].as<float>(guard.shoulder_threshold);
+            guard.base_safe_margin = ca["base_safe_margin"].as<float>(guard.base_safe_margin);
+        }
         if (auto jl = m["joint_limits"]) {
             cfg.joint_limits.clear();
             for (size_t i = 0; i < jl.size(); ++i) {
@@ -305,6 +367,8 @@ static ExecutorConfig LoadExecutorConfig(const std::string& config_path) {
     }
 
     if (auto p = root["place"]) {
+        cfg.verify_place_wrist_by_pose = p["verify_wrist_by_pose"].as<bool>(false);
+        cfg.place_release_open = p["release_open"].as<float>(cfg.place_release_open);
         if (auto pj = p["place_joints"]) {
             cfg.place_joints.clear();
             for (size_t i = 0; i < pj.size(); ++i) {
@@ -373,17 +437,30 @@ int main(int argc, char* argv[]) {
         DebugExecuteSafeAppConfig app = ParseArgs(argc, argv);
         if (app.config_path.empty() ||
             (!app.has_pose && !app.has_joints && !app.place_cycle &&
-                !app.recover_held_object)) {
+                !app.recover_held_object && !app.console_home)) {
             PrintUsage(argv[0]);
             return 1;
         }
 
+        if (app.at_place && (!app.recover_held_object || app.has_pose || app.has_joints || app.place_cycle)) {
+            std::cerr << "--at-place requires --recover-held-object alone" << std::endl;
+            return 1;
+        }
         ExecutorConfig exec_cfg = LoadExecutorConfig(app.config_path);
+        if (app.supervised && (app.has_pose || app.has_joints || app.place_cycle ||
+            (app.console_home && app.recover_held_object))) return 1;
+        if (app.supervised && app.recover_held_object && !exec_cfg.verify_place_wrist_by_pose) {
+            std::cerr << "console recovery requires place.verify_wrist_by_pose" << std::endl;
+            return 1;
+        }
+        if (app.at_place || app.supervised) exec_cfg.enable_on_start = false;
 
         std::cout << "[debug_execute_safe] config: " << app.config_path << std::endl;
         std::cout << "[debug_execute_safe] device: " << exec_cfg.device_plan << std::endl;
         std::cout << "[debug_execute_safe] urdf:   " << exec_cfg.urdf_path << std::endl;
-        if (app.recover_held_object) {
+        if (app.console_home) {
+            std::cout << "[debug_execute_safe] mode: empty gripper -> home" << std::endl;
+        } else if (app.recover_held_object) {
             std::cout
                 << "[debug_execute_safe] mode: recover held object at "
                 << "configured place -> release -> home" << std::endl;
@@ -435,6 +512,26 @@ int main(int argc, char* argv[]) {
             return 1;
         }
 
+        RecoveryWatch watch(executor);
+        if (app.supervised && !watch.Start()) return 2;
+        if (app.console_home) {
+            SupportPlane plane;
+            if (!LoadWorkspaceSupportPlane(app.config_path, plane) || !IsSupportPlaneUsable(plane)) {
+                std::cerr << "home blocked: invalid support plane" << std::endl;
+                return 1;
+            }
+            executor.SetSupportPlane(plane);
+            const std::string blocked = executor.PickupDriveBlocker();
+            if (!blocked.empty()) {
+                std::cerr << "home blocked: " << blocked << std::endl;
+                return 1;
+            }
+            if (executor.MoveToHome() != GraspResult::SUCCESS) {
+                std::cerr << "home failed: " << executor.GetDiagnostics().last_detail << std::endl;
+                return 1;
+            }
+            return 0;
+        }
         if (app.recover_held_object) {
             SupportPlane active_support_plane = app.support_plane;
             if (!app.has_support_plane && !LoadWorkspaceSupportPlane(
@@ -450,37 +547,26 @@ int main(int argc, char* argv[]) {
             }
             executor.SetSupportPlane(active_support_plane);
             if (!ConfirmStep(
-                    "[recovery] Move from current pose to configured place, "
-                    "release possible object, and return home?",
+                    app.at_place ? "[recovery] Verify current place pose, release here, then return home?" :
+                    "[recovery] Move from current pose to configured place, release possible object, and return home?",
                     app.auto_yes)) {
                 std::cout << "[debug_execute_safe] recovery aborted."
                     << std::endl;
                 return 2;
             }
-            auto place_result = executor.MoveToPlace();
+            const auto place_result = app.at_place ? GraspResult::SUCCESS : executor.MoveToPlace();
             if (place_result != GraspResult::SUCCESS) {
                 std::cerr
                     << "[debug_execute_safe] direct recovery place path "
                     << "failed, result="
-                    << static_cast<int>(place_result)
-                    << "; retrying through coordinated observe staging"
-                    << std::endl;
-                const auto staging_result = executor.MoveToObserve();
-                if (staging_result != GraspResult::SUCCESS) {
-                    std::cerr
-                        << "[debug_execute_safe] recovery observe staging "
-                        << "failed, result="
-                        << static_cast<int>(staging_result) << std::endl;
-                    return 1;
-                }
-                place_result = executor.MoveToPlace();
-                if (place_result != GraspResult::SUCCESS) {
-                    std::cerr
-                        << "[debug_execute_safe] staged recovery place "
-                        << "failed, result="
-                        << static_cast<int>(place_result) << std::endl;
-                    return 1;
-                }
+                    << static_cast<int>(place_result) << ". Gripper kept holding. "
+                    << executor.GetDiagnostics().last_detail << std::endl;
+                return 1;
+            }
+            std::string place_detail;
+            if ((app.at_place || app.supervised) && !executor.ConfirmPlacePose(place_detail)) {
+                std::cerr << "[debug_execute_safe] release blocked: " << place_detail << std::endl;
+                return 1;
             }
             auto recovery_result = executor.ReleaseObject();
             if (recovery_result != GraspResult::SUCCESS) {
@@ -493,6 +579,18 @@ int main(int argc, char* argv[]) {
                 std::cerr << "[debug_execute_safe] recovery close failed"
                     << std::endl;
                 return 1;
+            }
+            if (app.at_place || app.supervised) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                for (;;) {
+                    const std::string reason = executor.PickupDriveBlocker();
+                    if (reason.empty()) break;
+                    if (executor.DeviceCommandsLatched() || std::chrono::steady_clock::now() >= deadline) {
+                        std::cerr << "[debug_execute_safe] home blocked: " << reason << std::endl;
+                        return 1;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
             }
             recovery_result = executor.MoveToHome();
             if (recovery_result != GraspResult::SUCCESS) {

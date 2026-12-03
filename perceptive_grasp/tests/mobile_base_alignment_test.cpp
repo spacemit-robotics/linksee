@@ -7,10 +7,22 @@
  */
 
 #include "mobile_base_controller.h"
+#include "mobile_pickup.h"
 
 #include <cassert>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <fcntl.h>
 #include <iostream>
+#include <stdexcept>
+#include <string_view>
+#include <thread>
+#include <unistd.h>
+
+#include "grasp_executor.h"
 
 namespace {
 
@@ -426,9 +438,158 @@ void TestDetectsRepeatedAxisDirectionReversal() {
     assert(!IsMobileBaseDirectionReversal(forward, forward));
 }
 
+enum class GuardedDriveCase {
+    Distance, CoastAfterBrake, Stalled, ClearanceLost, YawDeviation, InvalidStop, OneStopSample,
+    PickupLeft, PickupRight
+};
+
+void TestGuardedDrive(GuardedDriveCase test_case) {
+    using std::chrono_literals::operator""ms;
+    const int terminal = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (terminal < 0 || grantpt(terminal) || unlockpt(terminal)) {
+        throw std::runtime_error("could not create fake chassis serial port");
+    }
+    auto config = TestConfig();
+    const bool left = test_case == GuardedDriveCase::PickupLeft;
+    const bool turning = left || test_case == GuardedDriveCase::PickupRight;
+    if (turning) {
+        config.angular_speed = 1.2f;
+        config.y_tolerance = 0.15f;
+    }
+    config.dev_path = ptsname(terminal);
+    config.settle_ms = 250;
+    perceptive_grasp::MobileBaseController controller(config);
+    const bool initialized = controller.Init();
+    const bool distance_control = test_case == GuardedDriveCase::Distance ||
+        test_case == GuardedDriveCase::CoastAfterBrake || test_case == GuardedDriveCase::Stalled ||
+        test_case == GuardedDriveCase::YawDeviation;
+    std::atomic<bool> finish{false};
+    std::atomic<bool> drove{false};
+    std::atomic<bool> braked{false};
+    std::atomic<bool> drove_after_brake{false};
+    std::thread uart([&]() {
+        std::string incoming;
+        bool moving = false;
+        bool sent_single_stop_sample = false;
+        std::chrono::steady_clock::time_point braked_at;
+        while (!finish.load()) {
+            std::string_view feedback = "imu;0.0,0,0;0.0,0,0\n";
+            const bool coasting = test_case == GuardedDriveCase::CoastAfterBrake && braked.load() &&
+                std::chrono::steady_clock::now() - braked_at < 240ms;
+            if ((moving && test_case != GuardedDriveCase::Stalled) || coasting) {
+                feedback = test_case == GuardedDriveCase::YawDeviation
+                    ? "imu;0.71,1,0;0.35,1,0\n" : "imu;0.71,1,0;0.71,1,0\n";
+                if (turning) feedback = left ? "imu;0.52,2,0;0.52,1,0\n" : "imu;0.52,1,0;0.52,2,0\n";
+            } else if (braked.load()) {
+                if (test_case == GuardedDriveCase::InvalidStop) {
+                    // The status says stop but the left wheel still reports nonzero speed.
+                    feedback = "imu;0.71,0,0;0.0,0,0\n";
+                } else if (test_case == GuardedDriveCase::OneStopSample) {
+                    if (sent_single_stop_sample) feedback = {};
+                    sent_single_stop_sample = true;
+                }
+            }
+            if (!feedback.empty() && write(terminal, feedback.data(), feedback.size()) < 0 &&
+                errno != EAGAIN && errno != EINTR) return;
+            char buffer[256]{};
+            const auto bytes = read(terminal, buffer, sizeof(buffer));
+            if (bytes > 0) incoming.append(buffer, static_cast<std::size_t>(bytes));
+            for (auto newline = incoming.find('\n'); newline != std::string::npos;
+                newline = incoming.find('\n')) {
+                const std::string command = incoming.substr(0, newline);
+                incoming.erase(0, newline + 1);
+                const auto separator = command.find(';');
+                if (separator == std::string::npos || separator + 1 >= command.size()) continue;
+                const bool expected_motion = turning
+                    ? command == (left ? "2,0.52;1,0.52" : "1,0.52;2,0.52")
+                    : command.front() == '1' && command[separator + 1] == '1';
+                if (expected_motion) {
+                    if (braked.load()) drove_after_brake.store(true);
+                    moving = true;
+                    drove.store(true);
+                }
+                if (drove.load() && command == "0,0.00;0,0.00") {
+                    if (!braked.load()) braked_at = std::chrono::steady_clock::now();
+                    moving = false;
+                    braked.store(true);
+                }
+            }
+            std::this_thread::sleep_for(10ms);
+        }
+    });
+    std::this_thread::sleep_for(220ms);
+    MobileBaseAlignmentCommand command;
+    command.type = MobileBaseAlignmentCommand::Type::DRIVE;
+    command.linear_x = 0.15f;
+    command.duration_ms = distance_control && test_case != GuardedDriveCase::Stalled ? 1500 : 400;
+    command.target_distance_m = distance_control ? 0.06f : 0.0f;
+    const float target_y = left ? 0.197f : -0.197f;
+    if (turning) command = perceptive_grasp::PlanPickupTurn(config, 0.394f, target_y, 0, {});
+    const auto result = controller.Execute(command, [&]() { return turning || distance_control || !drove.load(); });
+    const auto report = controller.LastMotionReport();
+    const bool expect_unconfirmed = test_case == GuardedDriveCase::InvalidStop ||
+        test_case == GuardedDriveCase::OneStopSample;
+    const bool retry_refused = !expect_unconfirmed ||
+        controller.Execute(command, []() { return true; }) == perceptive_grasp::GraspResult::MOVE_FAILED;
+    for (int wait = 0; wait < 30 && !braked.load(); ++wait) {
+        std::this_thread::sleep_for(10ms);
+    }
+    finish.store(true);
+    uart.join();
+    close(terminal);
+    if (!initialized || !drove.load() || !braked.load() || drove_after_brake.load()) {
+        throw std::runtime_error("guarded drive must start and send no movement frames after braking");
+    }
+    if (turning) {
+        if (result != perceptive_grasp::GraspResult::SUCCESS || !perceptive_grasp::ConfirmPickupTurn(command, report)) {
+            throw std::runtime_error("pickup turn must brake and confirm the requested yaw direction");
+        }
+        // Observe the same stationary target in the robot frame after the measured turn.
+        const float next_x = 0.394f * std::cos(report.yaw_rad) + target_y * std::sin(report.yaw_rad);
+        const float next_y = target_y * std::cos(report.yaw_rad) - 0.394f * std::sin(report.yaw_rad);
+        if (perceptive_grasp::PlanPickupTurn(config, next_x, next_y, 1, {target_y, std::nullopt}).type !=
+                MobileBaseAlignmentCommand::Type::NONE ||
+            perceptive_grasp::PlanPickupApproach(config, next_x, next_y, 1, 0.0f).type !=
+                MobileBaseAlignmentCommand::Type::DRIVE) {
+            throw std::runtime_error("once the observed target is aligned, the forward approach must be available");
+        }
+    } else if (test_case == GuardedDriveCase::Distance) {
+        if (result != perceptive_grasp::GraspResult::SUCCESS || !report.motion_confirmed ||
+            !Near(report.commanded_motion, 0.06f) || std::abs(report.forward_m - 0.06f) > 0.015f) {
+            throw std::runtime_error("distance-controlled drive must brake at the requested odometry distance");
+        }
+    } else if (test_case == GuardedDriveCase::CoastAfterBrake || test_case == GuardedDriveCase::Stalled) {
+        const auto cause = test_case == GuardedDriveCase::CoastAfterBrake ? "overshot" : "stopped short";
+        const auto trigger = test_case == GuardedDriveCase::CoastAfterBrake
+            ? "brake_trigger=distance" : "brake_trigger=deadline";
+        const bool coasted = test_case == GuardedDriveCase::CoastAfterBrake;
+        if (result != perceptive_grasp::GraspResult::SUCCESS || report.motion_confirmed != coasted ||
+            controller.HasUnconfirmedStop() || !report.odometry_available ||
+            report.detail.find(cause) == std::string::npos || report.detail.find(trigger) == std::string::npos ||
+            report.detail.find("target_m=0.0600 measured_m=") == std::string::npos ||
+            report.detail.find("forward_before_brake_m=") == std::string::npos ||
+            (coasted && report.braking_travel_m <= 0.02f)) {
+            throw std::runtime_error("a confirmed stop must allow visual reassessment and report the distance error");
+        }
+    } else {
+        const auto cause = test_case == GuardedDriveCase::YawDeviation
+            ? "deviated from the forward step" : "clearance lost";
+        const auto stop_status = expect_unconfirmed ? "CHASSIS STOP UNCONFIRMED"
+                                                    : "stop confirmed by wheel feedback";
+        if (result != perceptive_grasp::GraspResult::MOVE_FAILED ||
+            report.detail.find(cause) == std::string::npos ||
+            report.detail.find(stop_status) == std::string::npos ||
+            controller.HasUnconfirmedStop() != expect_unconfirmed || !retry_refused) {
+            throw std::runtime_error("guarded failure must report whether the chassis actually stopped");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
+    TestGuardedDrive(GuardedDriveCase::PickupLeft);
+    TestGuardedDrive(GuardedDriveCase::PickupRight);
     TestDefaultComfortRangeMatchesLinkseeChassisPrecision();
     TestNoMotionWhenTargetIsComfortable();
     TestLongitudinalNoiseDoesNotTriggerMinimumDrivePulse();
@@ -457,6 +618,13 @@ int main() {
     TestOdometryConfirmsWrappedRotation();
     TestMissingOdometryFallsBackToVisualConfirmation();
     TestDetectsRepeatedAxisDirectionReversal();
+    TestGuardedDrive(GuardedDriveCase::ClearanceLost);
+    TestGuardedDrive(GuardedDriveCase::Distance);
+    TestGuardedDrive(GuardedDriveCase::CoastAfterBrake);
+    TestGuardedDrive(GuardedDriveCase::Stalled);
+    TestGuardedDrive(GuardedDriveCase::YawDeviation);
+    TestGuardedDrive(GuardedDriveCase::InvalidStop);
+    TestGuardedDrive(GuardedDriveCase::OneStopSample);
     std::cout << "mobile_base_alignment_test passed" << std::endl;
     return 0;
 }

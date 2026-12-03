@@ -238,8 +238,14 @@ void GraspPipeline::HandlePlacing() {
                 std::string("Object released, returning to ") +
                     target_pose + "...");
     } else {
-        SetState(PipelineState::ERROR,
-                ResultMessage("Place failed", *result));
+        std::string reason = ResultMessage("Place failed", *result);
+        if (executor_->DeviceCommandsLatched()) {
+            stop_without_arm_recovery_ = true;
+            shutdown_requested_.store(true);
+            reason += "; device commands latched; placement stopped";
+            if (object_may_be_held_.load()) reason += "; gripper may still hold the object";
+        }
+        SetState(PipelineState::ERROR, reason);
     }
 }
 

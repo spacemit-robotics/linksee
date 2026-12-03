@@ -9,6 +9,8 @@
 #ifndef MOBILE_BASE_CONTROLLER_H
 #define MOBILE_BASE_CONTROLLER_H
 
+#include <atomic>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -81,6 +83,8 @@ struct MobileBaseAlignmentCommand {
     int duration_ms = 0;
     bool max_attempts_reached = false;
     std::string reason;
+    // Positive for odometry-controlled forward steps. duration_ms then bounds execution time.
+    float target_distance_m = 0.0f;
 };
 
 /** Chassis pose reported by the base driver. */
@@ -98,6 +102,7 @@ struct MobileBaseMotionReport {
     float lateral_m = 0.0f;
     float yaw_rad = 0.0f;
     float translation_m = 0.0f;
+    float braking_travel_m = 0.0f;
     float signed_progress = 0.0f;
     float required_progress = 0.0f;
     float commanded_motion = 0.0f;
@@ -163,19 +168,25 @@ public:
     bool Init();
 
     /** Execute one bounded chassis command and brake when it completes. */
-    GraspResult Execute(const MobileBaseAlignmentCommand& command);
+    GraspResult Execute(const MobileBaseAlignmentCommand& command,
+                        const std::function<bool()>& can_move = {},
+                        int first_feedback_timeout_ms = 0,
+                        const std::function<bool()>& operator_holding = {});
 
     /** Return the measured result of the most recently completed command. */
     MobileBaseMotionReport LastMotionReport() const;
 
-    /** Stop chassis motion immediately. */
-    void Brake();
+    /** Send a zero-velocity command and report whether the driver accepted it. */
+    bool Brake();
+
+    bool HasUnconfirmedStop() const { return stop_unconfirmed_.load(); }
 
 private:
     void SetLastMotionReport(const MobileBaseMotionReport& report);
 
     MobileBaseAlignmentConfig config_;
     void* chassis_ = nullptr;
+    std::atomic<bool> stop_unconfirmed_{false};
     mutable std::mutex motion_report_mutex_;
     MobileBaseMotionReport last_motion_report_;
 };

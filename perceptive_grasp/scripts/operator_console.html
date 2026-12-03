@@ -1,0 +1,1054 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <title>Linksee · 移动抓取操作台</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --ink: #202722;
+        --dim: #59655d;
+        --line: #d6ddd4;
+        --accent: #b2df45;
+        --bg: #f3f5f0;
+        font:
+          15px/1.5 "Inter",
+          "Noto Sans CJK SC",
+          "Microsoft YaHei",
+          sans-serif;
+        color: var(--ink);
+        background: var(--bg);
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+      }
+      button,
+      input,
+      select {
+        font: inherit;
+        color: inherit;
+      }
+      button {
+        cursor: pointer;
+        touch-action: manipulation;
+        border: 1px solid #bcc6bb;
+        border-radius: 6px;
+        background: white;
+        min-height: 42px;
+        padding: 7px 14px;
+        font-weight: 600;
+      }
+      button:hover:enabled {
+        background: #edf3e7;
+        border-color: #70836d;
+      }
+      button:disabled {
+        opacity: 0.46;
+        cursor: not-allowed;
+      }
+      button:focus-visible,
+      a:focus-visible,
+      select:focus-visible,
+      input:focus-visible {
+        outline: 3px solid #416310;
+        outline-offset: 2px;
+      }
+      button.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #17220b;
+      }
+      button.primary:hover:enabled {
+        background: #9bd130;
+      }
+      button.danger {
+        background: #fff4ee;
+        color: #973c22;
+        border-color: #dba28d;
+      }
+      header {
+        background: #202720;
+        color: white;
+        border-bottom: 3px solid var(--accent);
+      }
+      .top,
+      main {
+        width: min(1440px, 100% - 56px);
+        margin: auto;
+      }
+      .top {
+        display: flex;
+        align-items: center;
+        gap: 18px;
+        min-height: 58px;
+      }
+      .wordmark {
+        font-size: 23px;
+        font-weight: 800;
+        letter-spacing: -1px;
+      }
+      .product {
+        font-size: 14px;
+        border-left: 1px solid #60705e;
+        padding-left: 16px;
+        color: #d5ded2;
+      }
+      .conn {
+        margin-left: auto;
+        color: #c5d0c1;
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        font-size: 13px;
+      }
+      .dot {
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: #939b91;
+        display: inline-block;
+      }
+      .dot.live {
+        background: #b2df45;
+      }
+      main {
+        padding: 27px 0 45px;
+      }
+      h1,
+      h2,
+      h3,
+      p,
+      figure {
+        margin: 0;
+      }
+      h1 {
+        font-size: clamp(24px, 2.4vw, 34px);
+        letter-spacing: -0.04em;
+      }
+      h2 {
+        font-size: 18px;
+      }
+      h3 {
+        font-size: 14px;
+      }
+      .title,
+      .panel-heading,
+      .buttons,
+      .ownership,
+      .part,
+      .monitor-foot {
+        display: flex;
+        gap: 10px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      .title,
+      .panel-heading,
+      .ownership,
+      .part,
+      .monitor-foot {
+        justify-content: space-between;
+      }
+      .title {
+        margin-bottom: 17px;
+      }
+      .ownership {
+        border-block: 1px solid var(--line);
+        padding: 12px 0;
+        margin-bottom: 17px;
+      }
+      .ownership b {
+        margin-left: 10px;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1.32fr) minmax(345px, 1fr);
+        gap: 16px;
+        align-items: start;
+      }
+      .stack {
+        display: grid;
+        gap: 16px;
+      }
+      .panel {
+        background: #fff;
+        border: 1px solid var(--line);
+        border-radius: 9px;
+        overflow: hidden;
+      }
+      .panel-heading {
+        padding: 15px 18px;
+        border-bottom: 1px solid var(--line);
+      }
+      .minor,
+      .unit,
+      .monitor-foot {
+        color: var(--dim);
+        font-size: 13px;
+      }
+      .inset {
+        padding: 16px 18px;
+      }
+      .monitor {
+        background: #17201b;
+        color: #f1f5ee;
+      }
+      .monitor .panel-heading {
+        border-color: #384439;
+      }
+      .monitor .minor,
+      .monitor-foot {
+        color: #c2cfc3;
+      }
+      .viewport {
+        background: #111712;
+        min-height: 160px;
+        aspect-ratio: 8/3;
+        display: grid;
+        place-items: center;
+        text-align: center;
+      }
+      .viewport img {
+        width: 100%;
+        display: block;
+      }
+      .viewport p {
+        font-size: 14px;
+        color: #c0c9bd;
+      }
+      .monitor-foot button {
+        color: var(--ink);
+      }
+      .monitor-foot {
+        padding: 10px 18px;
+      }
+      .viewport:fullscreen {
+        display: grid;
+        background: #101410;
+        width: 100%;
+        height: 100%;
+        aspect-ratio: auto;
+      }
+      .viewport:fullscreen img {
+        height: 100%;
+        object-fit: contain;
+      }
+      .joints {
+        padding: 0 18px;
+      }
+      .joint {
+        display: grid;
+        grid-template-columns: minmax(85px, 1fr) 66px 43px 43px;
+        column-gap: 9px;
+        align-items: center;
+        padding: 12px 0;
+        border-bottom: 1px solid #e5e9e2;
+      }
+      .joint:last-child {
+        border-bottom: 0;
+      }
+      .joint strong {
+        display: block;
+        font-size: 14px;
+      }
+      .joint small {
+        font:
+          11px/1.4 ui-monospace,
+          monospace;
+        color: var(--dim);
+      }
+      .joint output,
+      .reading {
+        font:
+          600 16px/1.3 "IBM Plex Mono",
+          ui-monospace,
+          monospace;
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+      }
+      .joint button {
+        padding: 2px;
+        font-size: 21px;
+      }
+      .range {
+        height: 3px;
+        background: #e1e7dd;
+        border-radius: 4px;
+        max-width: 130px;
+        margin: 4px 0;
+      }
+      .range i {
+        display: block;
+        height: 100%;
+        background: #739d38;
+      }
+      .hand {
+        background: #f7f9f5;
+        border-top: 1px solid var(--line);
+        padding: 14px 18px;
+      }
+      .part + .part {
+        margin-top: 12px;
+      }
+      .status-grid {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 16px;
+      }
+      .status-grid span {
+        display: block;
+        color: var(--dim);
+        font-size: 13px;
+      }
+      .status-grid strong {
+        font-size: 15px;
+      }
+      .message {
+        border-top: 1px solid var(--line);
+        padding: 10px 18px;
+        background: #f7f9f5;
+        font-size: 14px;
+        overflow-wrap: anywhere;
+      }
+      .error {
+        color: #943b21;
+      }
+      .muted {
+        color: var(--dim);
+      }
+      label {
+        font-size: 13px;
+      }
+      select,
+      input {
+        border: 1px solid #bac4b8;
+        border-radius: 5px;
+        background: white;
+        padding: 7px;
+      }
+      dialog {
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 22px;
+        width: min(425px, 90vw);
+      }
+      dialog::backdrop {
+        background: #15211788;
+      }
+      dialog p {
+        margin: 13px 0 19px;
+      }
+      dialog .buttons {
+        justify-content: flex-end;
+      }
+      #pair {
+        margin-bottom: 16px;
+      }
+      #pair input {
+        max-width: 100%;
+        min-width: 0;
+        flex: 1;
+      }
+      #pair label {
+        flex-basis: 100%;
+      }
+      .panel-heading button.small {
+        padding: 3px 10px;
+        min-height: 34px;
+        font-size: 13px;
+      }
+      .task-fields {
+        display: grid;
+        gap: 12px;
+      }
+      .task-fields input {
+        width: 100%;
+      }
+      .task-fields label {
+        display: grid;
+        gap: 4px;
+      }
+      .task-fields details {
+        font-size: 13px;
+      }
+      .task-fields pre {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        max-height: 14rem;
+        overflow: auto;
+      }
+      .task-fields summary {
+        cursor: pointer;
+      }
+      .task-report {
+        overflow-wrap: anywhere;
+      }
+      #planImage {
+        width: 100%;
+      }
+      .direction-pad {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 6px;
+      }
+      .direction-pad [value="forward"] {
+        grid-column: 2;
+      }
+      .direction-pad button {
+        touch-action: none;
+        user-select: none;
+        -webkit-touch-callout: none;
+      }
+      .direction-pad .held {
+        background: #254939;
+        color: white;
+      }
+      .direction-pad [value="left"] {
+        grid-column: 1;
+        grid-row: 2;
+      }
+      .direction-pad [value="right"] {
+        grid-column: 3;
+        grid-row: 2;
+      }
+      .direction-pad [value="reverse"] {
+        grid-column: 2;
+        grid-row: 2;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      @media (max-width: 870px) {
+        .grid {
+          grid-template-columns: 1fr;
+        }
+        .top,
+        main {
+          width: min(100% - 24px, 700px);
+        }
+        main {
+          padding-top: 14px;
+        }
+        .stack {
+          display: contents;
+        }
+        .grid #taskPanel {
+          order: 1;
+        }
+        .grid > .panel {
+          order: 1;
+        }
+        .stack > section:not(.monitor) {
+          order: 2;
+        }
+        .title {
+          position: sticky;
+          top: 0;
+          z-index: 1;
+          padding: 6px 0;
+          background: var(--bg);
+        }
+        .grid {
+          gap: 12px;
+        }
+        .ownership {
+          align-items: flex-start;
+        }
+        .viewport {
+          min-height: 115px;
+        }
+      }
+      @media (max-width: 480px) {
+        .status-grid {
+          gap: 10px;
+        }
+        .top {
+          gap: 9px;
+        }
+        .product {
+          padding-left: 9px;
+        }
+        .panel-heading,
+        .inset,
+        .hand {
+          padding: 12px;
+        }
+        .joints {
+          padding: 0 12px;
+        }
+        .title button {
+          font-size: 14px;
+        }
+        .joint {
+          column-gap: 6px;
+        }
+        .ownership .buttons {
+          gap: 6px;
+        }
+        .buttons button {
+          padding-inline: 10px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="top">
+        <strong class="wordmark">Linksee</strong><span class="product">机器人控制台</span
+        ><span class="conn"><i class="dot" id="dot"></i><span id="network">连接中</span></span>
+      </div>
+    </header>
+    <main>
+      <div class="title">
+        <h1>移动抓取操作台</h1>
+        <button class="danger" id="hold" disabled>■　停止并保持</button>
+      </div>
+      <form id="pair" class="panel inset buttons" hidden>
+        <label for="key">粘贴 K3 终端显示的操作台链接或连接密钥</label
+        ><input id="key" type="password" autocomplete="off" required /><button>连接操作台</button>
+      </form>
+      <div class="ownership">
+        <div><span class="minor">控制权</span><b id="owner">等待读取</b></div>
+        <div class="buttons">
+          <button id="acquire" class="primary" disabled>接管控制</button
+          ><button id="release" disabled>释放控制权</button>
+        </div>
+      </div>
+      <div class="grid">
+        <div class="stack">
+          <section class="panel monitor">
+            <div class="panel-heading">
+              <h2>相机视野</h2>
+              <span class="minor" id="camera">等待相机</span>
+            </div>
+            <figure id="viewport" class="viewport">
+              <p id="empty">等待 RGB-D 图像</p>
+              <img id="stream" hidden alt="左侧为彩色画面，右侧为对齐深度图" />
+            </figure>
+            <div class="monitor-foot">
+              <span>左：彩色　/　右：深度</span><button class="small" id="full">全屏查看</button>
+            </div>
+          </section>
+          <section class="panel">
+            <div class="panel-heading">
+              <h2>设备状态</h2>
+              <span class="minor" id="fresh">等待接管</span>
+            </div>
+            <div id="status" class="inset status-grid">
+              <div><span>机械臂扭矩</span><strong id="armTorque">—</strong></div>
+              <div><span>夹爪扭矩</span><strong id="jawTorque">—</strong></div>
+              <div><span>机械臂运动</span><strong id="motion">—</strong></div>
+              <div><span>关节参考系</span><strong id="ref">—</strong></div>
+              <div><span>夹爪负载</span><strong id="load">—</strong></div>
+              <div><span>设备故障</span><strong id="fault">—</strong></div>
+            </div>
+            <p class="message" id="message" role="status">等待设备反馈</p>
+          </section>
+          <section class="panel">
+            <div class="panel-heading"><h2>状态控制与恢复</h2></div>
+            <div class="inset">
+              <div class="part">
+                <h3>扭矩控制</h3>
+                <div class="buttons">
+                  <button id="armTorqueAction" disabled>机械臂使能</button
+                  ><button id="jawTorqueAction" disabled>夹爪使能</button>
+                </div>
+              </div>
+              <div class="part">
+                <h3>设备恢复</h3>
+                <div class="buttons">
+                  <button data-action="reconnect" disabled>重新连接</button
+                  ><button data-action="home" disabled>空爪归位</button
+                  ><button data-action="place-home" disabled>移至放置位并归位</button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+        <div class="stack">
+          <section class="panel" id="taskPanel">
+            <div class="panel-heading">
+              <h2>抓取任务</h2>
+              <span class="minor" id="baseMode"></span>
+            </div>
+            <div class="inset task-fields">
+              <label
+                >目标物体<input id="target" list="targets" value="banana" maxlength="48" autocomplete="off"
+              /></label>
+              <datalist id="targets">
+                <option value="banana">香蕉</option>
+                <option value="carrot">胡萝卜</option>
+                <option value="apple">苹果</option>
+                <option value="bottle">瓶子</option>
+              </datalist>
+              <div class="buttons">
+                <button class="primary" id="grasp" disabled>开始抓取</button
+                ><button id="plan" disabled>只规划</button>
+              </div>
+              <p id="taskStatus" class="task-report" role="status">等待任务</p>
+              <details id="trace" hidden>
+                <summary>任务日志</summary>
+                <pre id="taskLog"></pre>
+              </details>
+              <details id="planFrame" hidden>
+                <summary>最近抓取规划图</summary>
+                <img id="planImage" alt="彩色和深度图上的截面与抓取点" />
+              </details>
+            </div>
+          </section>
+          <section class="panel">
+            <div class="panel-heading">
+              <h2>底盘控制</h2>
+              <select id="driveMode" aria-label="底盘操作模式">
+                <option value="step">点动</option>
+                <option value="hold">长按行驶</option>
+              </select>
+            </div>
+            <div class="inset task-fields">
+              <div class="direction-pad">
+                <button value="forward" disabled>↑ 前进</button><button value="left" disabled>↶ 左转</button>
+                <button value="reverse" disabled>↓ 后退</button><button value="right" disabled>↷ 右转</button>
+              </div>
+              <p class="minor" id="baseHint">接管后可操作</p>
+            </div>
+          </section>
+          <section class="panel">
+            <div class="panel-heading">
+              <h2>关节点动</h2>
+              <label for="step"
+                >步长
+                <select id="step">
+                  <option value="1">1°</option>
+                  <option value="3">3°</option>
+                  <option value="5">5°</option>
+                </select></label
+              >
+            </div>
+            <div id="joints" class="joints"></div>
+            <div class="hand">
+              <div class="part">
+                <h3>夹爪开度</h3>
+                <output class="reading" id="opening">—</output>
+              </div>
+              <div class="part">
+                <span class="unit" id="jawInfo">张开至配置开度</span>
+                <div class="buttons">
+                  <button id="jawClose" disabled>闭合</button><button id="jawOpen" disabled>张开</button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </main>
+    <dialog id="confirm" aria-labelledby="dialogTitle">
+      <h2 id="dialogTitle"></h2>
+      <p id="dialogText"></p>
+      <form method="dialog" class="buttons">
+        <button value="cancel" autofocus>取消</button><button value="yes" class="primary">确认执行</button>
+      </form>
+    </dialog>
+    <script>
+      "use strict";
+      const $ = (id) => document.getElementById(id);
+      const names = {
+        shoulder_pan: "底座旋转",
+        shoulder_lift: "肩关节",
+        elbow_flex: "肘关节",
+        wrist_flex: "腕部俯仰",
+        wrist_roll: "腕部旋转",
+      };
+      const prompts = {
+        arm_off: ["解除机械臂扭矩", "托住机械臂后再卸力，关节可能在重力作用下下垂。"],
+        jaw_off: ["解除夹爪扭矩", "确认物体下方可承接，手已离开夹爪。"],
+        arm_on: ["使能机械臂", "确认活动区已清空。设备按标定配置使能，超出软限位时可能执行回限动作。"],
+        jaw_on: ["使能夹爪", "请将手移出夹爪开合范围。"],
+        home: ["空爪归位", "确认夹爪已收空，且回 Home 的路径已清空。"],
+        "place-home": ["移至放置位并归位", "机械臂将从当前位置移至放置位，到位后松爪并归位。请确认移动路径畅通，放置区可以承接物体。"],
+        jaw_open: ["张开夹爪", "确认手已离开，夹持物下方可以承接。"],
+        jaw_close: ["闭合夹爪", "确认手已离开夹爪开合范围。"],
+      };
+      let lease = "",
+        seq = 0,
+        data = null,
+        paired = false,
+        sending = false,
+        pending = null,
+        localError = "",
+        streamStarted = false,
+        streamEpoch = 0;
+      const rows = [];
+      let drivePress = null;
+      function row(name, i) {
+        const el = document.createElement("div");
+        el.className = "joint";
+        el.innerHTML =
+          '<div><strong></strong><small></small><div class="range" aria-hidden="true"><i></i></div></div><output>—</output><button disabled>−</button><button disabled>＋</button>';
+        const label = names[name] || name;
+        el.querySelector("strong").textContent = label;
+        el.querySelector("small").textContent = name;
+        const buttons = [...el.querySelectorAll("button")];
+        buttons.forEach((b, j) => {
+          b.setAttribute("aria-label", label + (j ? "增加" : "减少"));
+          b.onclick = () => act("jog", { joint: i, value: Number($("step").value) * (j ? 1 : -1) });
+        });
+        $("joints").append(el);
+        rows.push({ el, buttons });
+      }
+      function setStream(status) {
+        $("camera").textContent = status;
+        if (status === "实时" && !streamStarted) {
+          streamStarted = true;
+          $("stream").src = "/stream?v=" + ++streamEpoch;
+        } else if (status !== "实时" && streamStarted) {
+          streamStarted = false;
+          $("stream").removeAttribute("src");
+          $("stream").hidden = true;
+          $("empty").hidden = false;
+        }
+        $("empty").textContent = status === "实时" ? "正在载入视频" : status;
+      }
+      $("stream").onload = () => {
+        if (streamStarted) {
+          $("stream").hidden = false;
+          $("empty").hidden = true;
+        }
+      };
+      $("stream").onerror = () => {
+        streamStarted = false;
+        $("stream").hidden = true;
+        $("empty").hidden = false;
+      };
+      function render() {
+        const d = data || {},
+          s = d.state || {},
+          mine = Boolean(lease && d.mine),
+          busy = Boolean(d.busy) || sending || Boolean(drivePress),
+          ready = paired && mine && !busy && d.fresh && !d.fault;
+        const task = d.task || {};
+        $("grasp").disabled = $("plan").disabled = !ready || !$("target").value.trim();
+        $("target").disabled = busy;
+        $("baseMode").textContent = d.mobile ? "底盘联动已启用" : "底盘联动未启用";
+        $("driveMode").disabled = busy;
+        document.querySelectorAll(".direction-pad button").forEach((b) => {
+          const active = drivePress?.button === b;
+          b.disabled = !active && (!ready || !d.base_steps);
+          b.classList.toggle("held", active);
+        });
+        $("baseHint").textContent = d.base_steps
+          ? ($("driveMode").value === "hold" ? "按住方向键行驶，松开停车。键盘可按住空格或回车。" : "点按一次走一个短步。")
+          : "底盘点动需启用自动接近配置。";
+        const kind = { grasp: "抓取", plan: "只规划", base: "底盘点动", "base-hold": "长按行驶" }[task.mode] || "";
+        const direction = { forward: "前进", reverse: "后退", left: "左转", right: "右转" };
+        const subject = direction[task.target] && task.mode?.startsWith("base") ? direction[task.target] : task.target;
+        const progress =
+          [...(task.lines || [])].reverse().find((l) => l.startsWith("[Stage ") && l.includes("START")) || "";
+        const result =
+          { RUNNING: "执行中", SUCCESS: "成功", FAILED: "失败", CANCELLED: "已中断" }[task.result] || "";
+        $("taskStatus").textContent = task.mode
+          ? [kind, subject, result, Number.isFinite(task.elapsed_ms) ? (task.elapsed_ms / 1000).toFixed(2) + " 秒" : "", task.detail || progress]
+              .filter(Boolean).join(" · ")
+          : "等待任务";
+        $("trace").hidden = !(task.lines || []).length;
+        const log = (task.lines || []).join("\n");
+        if ($("taskLog").textContent !== log) $("taskLog").textContent = log;
+        $("planFrame").hidden = !d.plan_version;
+        if ($("planImage").dataset.version !== (d.plan_version || "")) {
+          $("planImage").dataset.version = d.plan_version || "";
+          if (d.plan_version) $("planImage").src = "/plan.jpg?v=" + d.plan_version;
+          else $("planImage").removeAttribute("src");
+        }
+        $("hold").textContent =
+          d.busy === "grasp" ? "中断任务并安全收尾" : (drivePress || d.busy?.startsWith("base")) ? "停止底盘" : "■　停止并保持";
+        $("owner").textContent = mine ? "本页已接管" : d.owned ? "其他页面已接管" : "无人接管";
+        $("acquire").disabled = !paired || d.owned || busy;
+        $("release").disabled = !mine;
+        $("hold").disabled = !mine;
+        $("network").textContent = paired ? "操作台在线" : "等待连接";
+        $("dot").classList.toggle("live", paired);
+        $("fresh").textContent = d.busy
+          ? "显示上次采样"
+          : d.fresh
+            ? "反馈在线"
+            : d.owned
+              ? "反馈更新中"
+              : "接管后读取";
+        const tri = (v, on, off) => (v === true ? on : v === false ? off : "—");
+        $("armTorque").textContent = tri(s.enabled, "已使能", "已卸力");
+        $("jawTorque").textContent = tri(s.effector_enabled, "已使能", "已卸力");
+        const motion = { jog: "执行点动", home: "执行归位", "place-home": "执行放置恢复", hold: "正在保持" };
+        $("motion").textContent =
+          motion[d.busy] || (d.fresh && !d.busy ? tri(s.moving, "运动中", "静止") : "—");
+        $("ref").textContent = tri(s.joint_reference_verified, "已确认", "未确认");
+        $("fault").textContent =
+          d.fault || s.latched || s.fault || s.effector_fault ? "需检查" : d.state ? "正常" : "—";
+        $("load").textContent = s.effector_loads?.length ? (s.effector_loads[0] * 100).toFixed(1) + "%" : "—";
+        $("opening").textContent = s.effector_positions?.length
+          ? (s.effector_positions[0] * 100).toFixed(1) + "%"
+          : "—";
+        $("jawInfo").textContent = d.jaw_open
+          ? "张开目标 " + Math.round(100 * d.jaw_open) + "%"
+          : "张开至配置开度";
+        if (!rows.length && d.joints) d.joints.forEach(row);
+        rows.forEach(({ el, buttons }, i) => {
+          let rad = s.joints_rad?.[i],
+            limits = d.limits?.[i];
+          el.querySelector("output").textContent = Number.isFinite(rad)
+            ? ((rad * 180) / Math.PI).toFixed(1) + "°"
+            : "—";
+          el.querySelector(".range i").style.width =
+            limits && Number.isFinite(rad)
+              ? Math.max(0, Math.min(100, (100 * (rad - limits[0])) / (limits[1] - limits[0]))) + "%"
+              : "0%";
+          buttons.forEach((b, j) => {
+            const next = rad + ((j ? 1 : -1) * Number($("step").value) * Math.PI) / 180;
+            b.disabled =
+              !ready ||
+              !s.enabled ||
+              !s.joint_reference_verified ||
+              !limits ||
+              next < limits[0] ||
+              next > limits[1];
+          });
+        });
+        for (const [id, on, label] of [
+          ["armTorqueAction", s.enabled, "机械臂"],
+          ["jawTorqueAction", s.effector_enabled, "夹爪"],
+        ]) {
+          $(id).disabled = !ready;
+          $(id).textContent = label + (on ? "卸力" : "使能");
+        }
+        $("jawOpen").disabled = $("jawClose").disabled = !ready || !s.effector_enabled;
+        document.querySelectorAll("[data-action]").forEach((b) => {
+          b.disabled =
+            b.dataset.action === "reconnect"
+              ? !mine || busy
+              : !ready ||
+                !s.enabled ||
+                !s.effector_enabled ||
+                (b.dataset.action === "place-home" && (!d.release_at_place || s.joint_reference_verified !== true));
+        });
+        $("message").textContent = localError || d.message || "等待连接";
+        $("message").classList.toggle("error", Boolean(localError || d.fault));
+        setStream(d.camera || "等待相机");
+      }
+      async function request(path, body) {
+        const opts = {
+          cache: "no-store",
+          headers: { "X-Control-Lease": lease },
+          signal: AbortSignal.timeout(3500),
+        };
+        if (body) {
+          opts.method = "POST";
+          opts.headers["Content-Type"] = "application/json";
+          opts.body = JSON.stringify(body);
+        }
+        const r = await fetch(path, opts);
+        const j = await r.json();
+        if (!r.ok) {
+          const e = new Error(j.error || "请求失败");
+          e.status = r.status;
+          throw e;
+        }
+        return j;
+      }
+      async function refresh() {
+        const currentLease = lease;
+        const d = await request("/api/state");
+        if (currentLease !== lease) return;
+        if (!paired) localError = "";
+        paired = true;
+        data = d;
+        if (lease && !d.mine) {
+          endDrive();
+          lease = "";
+        }
+        $("pair").hidden = true;
+        render();
+      }
+      async function poll() {
+        try {
+          if (lease && !document.hidden) await request("/api/action", { action: "heartbeat" });
+          await refresh();
+        } catch (e) {
+          endDrive();
+          if (e.status === 403) {
+            lease = "";
+          }
+          paired = false;
+          data = null;
+          $("pair").hidden = e.status !== 401;
+          localError = e.message;
+          render();
+        }
+        setTimeout(poll, 650);
+      }
+      async function pair(key) {
+        await request("/api/pair", { key });
+        localError = "";
+        $("key").value = "";
+        await refresh();
+      }
+      $("pair").onsubmit = async (e) => {
+        e.preventDefault();
+        let key = $("key").value.trim();
+        try {
+          if (/^https?:\/\//.test(key) && key.includes("#key=")) {
+            key = new URLSearchParams(new URL(key).hash.slice(1)).get("key") || "";
+          }
+          await pair(key);
+        } catch (e) {
+          localError = e.message;
+          render();
+        }
+      };
+      async function act(action, extra = {}) {
+        if (action === "hold" && drivePress) { endDrive(); return; }
+        if (action === "release") endDrive();
+        if (sending && action !== "hold") return;
+        localError = "";
+        sending = true;
+        render();
+        try {
+          const result = await request("/api/action", { action, seq: ++seq, ...extra });
+          if (action === "acquire") {
+            lease = result.lease;
+            if (document.hidden) relinquish();
+          }
+          if (action === "release") lease = "";
+          await refresh();
+        } catch (e) {
+          localError = e.message;
+        } finally {
+          sending = false;
+          render();
+        }
+      }
+      function ask(action, extra = {}) {
+        let key = action === "jaw" ? "jaw_" + extra.value : action;
+        if (!prompts[key]) return act(action, extra);
+        [$("dialogTitle").textContent, $("dialogText").textContent] = prompts[key];
+        pending = { action, extra, lease };
+        $("confirm").returnValue = "";
+        $("confirm").showModal();
+      }
+      $("confirm").onclose = () => {
+        if ($("confirm").returnValue === "yes" && pending && lease && lease === pending.lease)
+          act(pending.action, pending.extra);
+        pending = null;
+      };
+      for (const a of ["acquire", "release", "hold"]) $(a).onclick = () => act(a);
+      $("armTorqueAction").onclick = () => ask(data.state.enabled ? "arm_off" : "arm_on");
+      $("jawTorqueAction").onclick = () => ask(data.state.effector_enabled ? "jaw_off" : "jaw_on");
+      $("jawClose").onclick = () => ask("jaw", { value: "close" });
+      $("jawOpen").onclick = () => ask("jaw", { value: "open" });
+      document.querySelectorAll("[data-action]").forEach((b) => (b.onclick = () => ask(b.dataset.action)));
+      $("target").oninput = render;
+      for (const action of ["grasp", "plan"])
+        $(action).onclick = () => act(action, { value: $("target").value.trim() });
+      function endDrive() {
+        const p = drivePress;
+        if (!p) return;
+        drivePress = null;
+        clearTimeout(p.timer);
+        fetch("/api/action", {
+          method: "POST", keepalive: true,
+          headers: { "Content-Type": "application/json", "X-Control-Lease": p.lease },
+          body: JSON.stringify({ action: "base-end", press: p.id }),
+        }).catch(() => {});
+        render();
+      }
+      async function beginDrive(button, input) {
+        if (drivePress || button.disabled || !lease || document.hidden) return;
+        const p = { button, input, id: ++seq, lease, timer: null };
+        drivePress = p;
+        localError = "";
+        render();
+        async function renew() {
+          if (drivePress !== p) return;
+          try {
+            await request("/api/action", { action: "base-keep", press: p.id });
+            if (drivePress === p) p.timer = setTimeout(renew, 100);
+          } catch (e) {
+            if (drivePress === p) { localError = e.message; endDrive(); }
+          }
+        }
+        try {
+          await request("/api/action", { action: "base-hold", value: button.value, seq: p.id });
+          await renew();
+        } catch (e) {
+          if (drivePress === p) { localError = e.message; endDrive(); }
+        }
+      }
+      $("driveMode").onchange = render;
+      for (const b of document.querySelectorAll(".direction-pad button")) {
+        b.onclick = () => { if ($("driveMode").value === "step") act("base", { value: b.value }); };
+        b.onpointerdown = (e) => {
+          if ($("driveMode").value !== "hold" || !e.isPrimary || e.button !== 0 || drivePress) return;
+          e.preventDefault();
+          b.focus();
+          b.setPointerCapture(e.pointerId);
+          beginDrive(b, e.pointerId);
+        };
+        b.onpointerup = b.onpointercancel = b.onlostpointercapture = (e) => {
+          if (drivePress?.input === e.pointerId) endDrive();
+        };
+        b.oncontextmenu = (e) => { if ($("driveMode").value === "hold") e.preventDefault(); };
+        b.onkeydown = (e) => {
+          if ($("driveMode").value !== "hold" || !["Space", "Enter"].includes(e.code)) return;
+          e.preventDefault();
+          if (!e.repeat) beginDrive(b, e.code);
+        };
+        b.onkeyup = (e) => { if (drivePress?.input === e.code) { e.preventDefault(); endDrive(); } };
+        b.onblur = () => { if (drivePress?.button === b) endDrive(); };
+      }
+      window.addEventListener("blur", endDrive);
+      window.addEventListener("offline", endDrive);
+      $("step").onchange = render;
+      $("full").onclick = async () => {
+        try {
+          await $("viewport").requestFullscreen();
+        } catch {
+          localError = "浏览器未提供全屏显示";
+          render();
+        }
+      };
+      function relinquish() {
+        endDrive();
+        if (!lease) return;
+        const old = lease;
+        lease = "";
+        fetch("/api/action", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Control-Lease": old },
+          body: JSON.stringify({ action: "release" }),
+          keepalive: true,
+        }).catch(() => {});
+        render();
+      }
+      document.addEventListener("keydown", (event) => {
+        if (event.repeat && event.target.closest("button")) event.preventDefault();
+      });
+      window.addEventListener("pagehide", relinquish);
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) relinquish();
+      });
+      (async () => {
+        const key = new URLSearchParams(location.hash.slice(1)).get("key");
+        if (key) {
+          history.replaceState(null, "", location.pathname);
+          try {
+            await pair(key);
+          } catch (e) {
+            localError = e.message;
+          }
+        }
+        poll();
+      })();
+    </script>
+  </body>
+</html>
