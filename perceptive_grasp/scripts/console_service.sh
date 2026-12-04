@@ -15,6 +15,7 @@ linksee-console-service() {
     local cmd="${1:-}"
     shift || true
     local extra_args=("$@")
+    local attempt
 
     case "$cmd" in
     start)
@@ -27,8 +28,7 @@ linksee-console-service() {
         linksee-console "${extra_args[@]}" >>"$LOG_FILE" 2>&1 &
         echo $! >"$PID_FILE"
         # wait for the pairing link to appear in the log
-        local i
-        for i in $(seq 1 50); do
+        for ((attempt = 0; attempt < 50; attempt++)); do
             if grep -q "操作台 http" "$LOG_FILE" 2>/dev/null; then
                 echo "started, pid $(cat "$PID_FILE")"
                 tail -1 "$LOG_FILE"
@@ -53,8 +53,7 @@ linksee-console-service() {
         pid=$(cat "$PID_FILE")
         if kill -0 "$pid" 2>/dev/null; then
             kill "$pid"
-            local i
-            for i in $(seq 1 50); do
+            for ((attempt = 0; attempt < 50; attempt++)); do
                 kill -0 "$pid" 2>/dev/null || break
                 sleep 0.2
             done
