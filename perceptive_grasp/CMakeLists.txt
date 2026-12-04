@@ -21,6 +21,7 @@ option(X86_STANDALONE "Shortcut: OPENCV_DNN detector + MOCK executor" OFF)
 option(USE_OPENCV_DNN "Use OpenCV DNN for detection (no VisionService needed)" OFF)
 option(USE_MOCK_EXECUTOR "Use mock executor (no real arm)" OFF)
 option(ENABLE_ROS2_VOICE "Enable optional ROS2 std_msgs/String voice bridge" OFF)
+option(ENABLE_PICKUP_ROS_SCAN "Enable ROS 2 LaserScan approach guard" OFF)
 option(ENABLE_LAS2_CAMERA
        "Enable optional spacemit_las2 stereo camera backend" ON)
 option(ENABLE_WEBRTC_AEC
@@ -117,6 +118,11 @@ endif()
 
 # ============ 源文件 ============
 
+if(ENABLE_PICKUP_ROS_SCAN)
+    find_package(rclcpp REQUIRED)
+    find_package(sensor_msgs REQUIRED)
+endif()
+
 set(SOURCES
     src/main.cpp
     src/camera_calibration.cpp
@@ -125,6 +131,7 @@ set(SOURCES
     src/gripper_holding.cpp
     src/grasp_planner.cpp
     src/grasp_pipeline.cpp
+    src/camera_pitch.cpp
     src/grasp_pipeline_execution.cpp
     src/grasp_pipeline_runtime.cpp
     src/simulation_color_detector.cpp
@@ -132,7 +139,11 @@ set(SOURCES
     src/stereo_geometry.cpp
     src/target_association.cpp
     src/mobile_base_controller.cpp
+    src/mobile_pickup.cpp
+    src/grasp_pipeline_pickup.cpp
+    src/pickup_scan_guard.cpp
     src/orientation_estimator.cpp
+    src/camera_view.cpp
     src/pipeline_debug_writer.cpp
     src/pipeline_state.cpp
     src/pipeline_timing.cpp
@@ -464,6 +475,12 @@ endif()
 
 target_include_directories(perceptive_grasp_core PRIVATE ${EXTRA_INCLUDE_DIRS})
 target_link_libraries(perceptive_grasp_core PRIVATE ${EXTRA_LIBRARIES})
+if(ENABLE_PICKUP_ROS_SCAN)
+    target_compile_definitions(perceptive_grasp_core PRIVATE ENABLE_PICKUP_ROS_SCAN=1)
+    target_include_directories(perceptive_grasp_core PRIVATE ${sensor_msgs_INCLUDE_DIRS})
+    target_link_libraries(perceptive_grasp_core PRIVATE rclcpp::rclcpp
+        ${sensor_msgs_TARGETS} ${sensor_msgs_LIBRARIES})
+endif()
 target_link_options(perceptive_grasp_core PRIVATE ${EXTRA_LINK_OPTIONS})
 if(EXTRA_BUILD_RPATH)
     set_target_properties(perceptive_grasp_core PROPERTIES
@@ -500,6 +517,9 @@ add_custom_target(perceptive_grasp ALL
         "${CMAKE_BINARY_DIR}/perceptive_grasp"
     COMMAND chmod +x "${CMAKE_BINARY_DIR}/perceptive_grasp"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/camera_view_server.py"
+        "${CMAKE_BINARY_DIR}/camera_view_server.py"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/local_voice_bridge.py"
         "${CMAKE_BINARY_DIR}/local_voice_bridge.py"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -515,6 +535,7 @@ add_custom_target(perceptive_grasp ALL
     DEPENDS
         perceptive_grasp_core
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_perceptive_grasp.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/camera_view_server.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/local_voice_bridge.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/asr_backend.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/scripts/asr_node.py"
@@ -522,13 +543,35 @@ add_custom_target(perceptive_grasp ALL
     COMMENT "Preparing perceptive_grasp structured-log launcher"
 )
 
+configure_file(scripts/operator_console.py linksee-console COPYONLY)
+configure_file(scripts/operator_console.html operator_console.html COPYONLY)
+
 # ============ 单元测试 ============
 
 enable_testing()
 
+add_test(NAME operator_console_test COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_operator_console.py)
+
+add_executable(mobile_pickup_test tests/mobile_pickup_test.cpp
+    src/mobile_pickup.cpp src/pickup_scan_guard.cpp)
+target_include_directories(mobile_pickup_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+if(ENABLE_PICKUP_ROS_SCAN)
+    target_compile_definitions(mobile_pickup_test PRIVATE ENABLE_PICKUP_ROS_SCAN=1)
+    target_include_directories(mobile_pickup_test PRIVATE ${sensor_msgs_INCLUDE_DIRS})
+    target_link_libraries(mobile_pickup_test PRIVATE rclcpp::rclcpp
+        ${sensor_msgs_TARGETS} ${sensor_msgs_LIBRARIES})
+endif()
+add_test(NAME mobile_pickup_test COMMAND mobile_pickup_test)
+set_tests_properties(mobile_pickup_test PROPERTIES
+    ENVIRONMENT "ROS_LOCALHOST_ONLY=1;ROS_DOMAIN_ID=83" TIMEOUT 12)
+add_test(NAME calibrated_pitch_move_test COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_calibrated_pitch_move.py)
+
 add_executable(mobile_base_alignment_test
     tests/mobile_base_alignment_test.cpp
     src/mobile_base_controller.cpp
+    src/mobile_pickup.cpp
     ${CHASSIS_SOURCES}
 )
 target_include_directories(mobile_base_alignment_test PRIVATE
@@ -910,6 +953,12 @@ endif()
 install(PROGRAMS scripts/run_perceptive_grasp.py
     DESTINATION bin
     RENAME perceptive_grasp)
+install(FILES scripts/camera_view_server.py scripts/operator_console.html DESTINATION bin)
+install(PROGRAMS scripts/operator_console.py DESTINATION bin RENAME linksee-console)
+install(PROGRAMS scripts/console_service.sh DESTINATION bin RENAME linksee-console-service)
+install(PROGRAMS scripts/linksee-calibrate DESTINATION bin)
+configure_file(scripts/camera_pitch.py linksee-camera-pitch COPYONLY)
+install(PROGRAMS scripts/camera_pitch.py DESTINATION bin RENAME linksee-camera-pitch)
 install(DIRECTORY config/ DESTINATION share/perceptive_grasp/config)
 install(DIRECTORY docs/ DESTINATION share/perceptive_grasp/docs)
 install(DIRECTORY urdf/ DESTINATION share/perceptive_grasp/urdf)
@@ -926,6 +975,8 @@ install(PROGRAMS
     scripts/local_voice_bridge.py
     scripts/tts_node.py
     scripts/calibrate_hand_eye.py
+    scripts/calibrate_camera_pitch.py
+    scripts/camera_pitch.py
     DESTINATION share/perceptive_grasp/scripts)
 install(FILES scripts/hand_eye_collection.py
     DESTINATION share/perceptive_grasp/scripts)
@@ -1192,6 +1243,15 @@ if(NOT USE_MOCK_EXECUTOR)
         PkgConfig::URDFDOM
         pthread
     )
+    set(SO101_TEST_FIXTURE "${CMAKE_CURRENT_SOURCE_DIR}/../../../../components/control/manipulation/tests/test_so101.py")
+    if(EXISTS "${SO101_TEST_FIXTURE}")
+        add_test(NAME console_base_test COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_console_base.py $<TARGET_FILE:perceptive_grasp_core>
+            "${SO101_TEST_FIXTURE}")
+        add_test(NAME console_recovery_test COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_console_recovery.py $<TARGET_FILE:debug_execute_safe>
+            "${SO101_TEST_FIXTURE}")
+    endif()
     install(TARGETS debug_execute_safe DESTINATION bin)
 endif()
 

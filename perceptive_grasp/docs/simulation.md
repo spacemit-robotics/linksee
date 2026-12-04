@@ -69,6 +69,13 @@ PC 用 GLFW/OpenGL，K3 用系统镜像提供的原生 X11/gl4es 与 EGL/GLES �
 
 `serve --no-viewer` 只隐藏窗口，模拟 RGB-D 相机仍需要可用的 `DISPLAY`（桌面会话、SSH X11 转发或 Xvfb 均可）；仅远程客户端不需要显示环境。启动脚本把 Mesa 软件渲染线程数默认设为 `2`，可用 `LP_NUM_THREADS` 覆盖，该设置不改变硬件渲染方式。
 
+如果 K3 在 Xvfb 中启动服务时报 `OpenGL ARB_framebuffer_object required`，为这次进程取消板载 GPU 选择并让 Mesa 使用软件渲染：
+
+```bash
+env -u MESA_LOADER_DRIVER_OVERRIDE LIBGL_ALWAYS_SOFTWARE=1 \
+  xvfb-run -a python3 scripts/run_manipulation_simulation.py serve
+```
+
 ### 服务地址
 
 | 服务 | 默认回环端口 | 用途 |

@@ -11,7 +11,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <ctime>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <thread>
 
 #include "grasp_executor.h"
@@ -210,7 +213,8 @@ MobileBaseMotionReport EvaluateMobileBaseMotion(
         static_cast<float>(command.duration_ms) / 1000.0f;
     report.commanded_motion =
         command.type == MobileBaseAlignmentCommand::Type::DRIVE
-        ? std::fabs(command.linear_x) * duration_s
+        ? (command.target_distance_m > 0.0f ? command.target_distance_m
+                                            : std::fabs(command.linear_x) * duration_s)
         : std::fabs(command.angular_z) * duration_s;
 
     if (!before.has_value() || !after.has_value()) {
@@ -355,7 +359,8 @@ bool MobileBaseController::Init() {
 }
 
 GraspResult MobileBaseController::Execute(
-    const MobileBaseAlignmentCommand& command) {
+    const MobileBaseAlignmentCommand& command, const std::function<bool()>& can_move,
+    int first_feedback_timeout_ms, const std::function<bool()>& operator_holding) {
     SetLastMotionReport(MobileBaseMotionReport{});
     if (command.type == MobileBaseAlignmentCommand::Type::NONE) {
         MobileBaseMotionReport report;
@@ -367,7 +372,24 @@ GraspResult MobileBaseController::Execute(
     if (!config_.enabled) {
         return GraspResult::SUCCESS;
     }
+    if (HasUnconfirmedStop()) {
+        MobileBaseMotionReport report;
+        report.detail = "CHASSIS STOP UNCONFIRMED. Use the hardware emergency stop";
+        SetLastMotionReport(report);
+        return GraspResult::MOVE_FAILED;
+    }
+    const bool distance_control = command.target_distance_m > 0.0f;
+    if (operator_holding && (!can_move || distance_control)) return GraspResult::MOVE_FAILED;
+    if (distance_control && (!can_move || command.type != MobileBaseAlignmentCommand::Type::DRIVE ||
+        !std::isfinite(command.target_distance_m) || command.linear_x <= 0.0f ||
+        command.angular_z != 0.0f)) {
+        MobileBaseMotionReport report;
+        report.detail = "invalid odometry-controlled forward command";
+        SetLastMotionReport(report);
+        return GraspResult::MOVE_FAILED;
+    }
 #ifndef HAVE_CHASSIS
+    (void)can_move;
     std::cerr << "[MobileBase] cannot execute without chassis SDK"
             << std::endl;
     return GraspResult::MOVE_FAILED;
@@ -388,10 +410,89 @@ GraspResult MobileBaseController::Execute(
             << " duration_ms=" << command.duration_ms << std::endl;
 
     auto* chassis = static_cast<chassis_dev*>(chassis_);
+    const auto stopped = [this](const chassis_velocity_t& velocity) {
+        const float wheel_speed_difference = std::abs(velocity.wz) * config_.wheel_base;
+        return std::abs(velocity.vx) + wheel_speed_difference * 0.5f <= 0.015f &&
+            std::abs(velocity.vy) <= 0.015f && std::abs(velocity.wz) <= 0.05f;
+    };
+    const bool turning = command.type == MobileBaseAlignmentCommand::Type::ROTATE;
+    float left_peak = 0.0f;
+    float right_peak = 0.0f;
+    const auto feedback = [&](
+        chassis_velocity_t& velocity, chassis_pose_t& pose, uint64_t* feedback_ns = nullptr) {
+        const bool ok = can_move
+            ? chassis_get_fresh_odom(chassis, &velocity, &pose, 200, feedback_ns) == CHASSIS_OK
+            : ReadOdom(chassis, velocity, pose);
+        if (ok && turning) {
+            const float half_difference = velocity.wz * config_.wheel_base * 0.5f;
+            const float left = velocity.vx - half_difference;
+            const float right = velocity.vx + half_difference;
+            if (std::abs(left) > std::abs(left_peak)) left_peak = left;
+            if (std::abs(right) > std::abs(right_peak)) right_peak = right;
+        }
+        return ok;
+    };
+    const auto brake_and_confirm = [this, &stopped, &feedback](
+        chassis_velocity_t& velocity, chassis_pose_t& pose) {
+        using Clock = std::chrono::steady_clock;
+        const auto settle_until = Clock::now() +
+            std::chrono::milliseconds(std::max(config_.settle_ms, 250));
+        const auto deadline = settle_until + std::chrono::milliseconds(300);
+        uint64_t last_feedback_ns = 0;
+        int stationary_samples = 0;
+        bool brake_sent = false;
+        while (Clock::now() < deadline) {
+            if (!brake_sent && Brake()) {
+                timespec sent = {};
+                if (clock_gettime(CLOCK_MONOTONIC, &sent) != 0) return false;
+                last_feedback_ns = static_cast<uint64_t>(sent.tv_sec) * 1000000000 + sent.tv_nsec;
+                brake_sent = true;
+            }
+            uint64_t current_feedback_ns = 0;
+            if (brake_sent && feedback(velocity, pose, &current_feedback_ns)) {
+                if (current_feedback_ns > last_feedback_ns) {
+                    last_feedback_ns = current_feedback_ns;
+                    stationary_samples = stopped(velocity) ? stationary_samples + 1 : 0;
+                }
+                if (stationary_samples >= 3 && Clock::now() >= settle_until) return true;
+            } else {
+                stationary_samples = 0;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return false;
+    };
+    const auto fail_guarded_motion = [this](const char* detail, bool confirmed_stopped) {
+        MobileBaseMotionReport report;
+        report.detail = std::string(detail) + (confirmed_stopped
+            ? ". Chassis stop confirmed by wheel feedback"
+            : ". CHASSIS STOP UNCONFIRMED. Use the hardware emergency stop");
+        if (!confirmed_stopped) {
+            stop_unconfirmed_.store(true);
+            std::cerr << "[Main] " << report.detail << std::endl;
+        }
+        SetLastMotionReport(report);
+        return GraspResult::MOVE_FAILED;
+    };
+    const auto stop_on_failure = [&brake_and_confirm, &fail_guarded_motion](const char* detail) {
+        chassis_velocity_t velocity = {};
+        chassis_pose_t pose = {};
+        return fail_guarded_motion(detail, brake_and_confirm(velocity, pose));
+    };
     chassis_velocity_t before_velocity = {};
     chassis_pose_t before_pose = {};
-    const bool have_before_odom =
-        ReadOdom(chassis, before_velocity, before_pose);
+    bool have_before_odom = feedback(before_velocity, before_pose);
+    // A freshly opened UART may not have delivered its first wheel sample yet.
+    const auto first_deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(first_feedback_timeout_ms);
+    while (!have_before_odom && can_move && can_move() &&
+            std::chrono::steady_clock::now() < first_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        have_before_odom = feedback(before_velocity, before_pose);
+    }
+    if (can_move && (!have_before_odom || !stopped(before_velocity))) {
+        return stop_on_failure("Fresh stationary chassis feedback required before approach");
+    }
     std::optional<MobileBaseOdometry> before_odom;
     if (have_before_odom) {
         PrintOdom("before", before_velocity, before_pose);
@@ -401,14 +502,51 @@ GraspResult MobileBaseController::Execute(
 
     const auto deadline = std::chrono::steady_clock::now() +
         std::chrono::milliseconds(command.duration_ms);
-    while (std::chrono::steady_clock::now() < deadline) {
+    const float cos_start = std::cos(before_pose.yaw);
+    const float sin_start = std::sin(before_pose.yaw);
+    const float brake_lead = std::min(command.target_distance_m * 0.20f,
+                                        command.linear_x * 0.045f);
+    float forward_before_brake = 0.0f;
+    float speed_before_brake = 0.0f;
+    bool reached_brake_distance = false;
+    while (operator_holding ? operator_holding() : std::chrono::steady_clock::now() < deadline) {
+        if (can_move && !can_move()) {
+            return stop_on_failure("Forward clearance lost or cancelled");
+        }
+        chassis_velocity_t current_velocity = {};
+        chassis_pose_t current_pose = {};
+        if (can_move && !feedback(current_velocity, current_pose)) {
+            return stop_on_failure("Chassis feedback lost");
+        }
+        if (distance_control) {
+            const float dx = current_pose.x - before_pose.x;
+            const float dy = current_pose.y - before_pose.y;
+            const float forward = cos_start * dx + sin_start * dy;
+            const float lateral = -sin_start * dx + cos_start * dy;
+            const float yaw = NormalizeAngle(current_pose.yaw - before_pose.yaw);
+            if (!std::isfinite(forward) || !std::isfinite(lateral) || !std::isfinite(yaw) ||
+                forward < -0.01f || std::abs(lateral) > 0.03f || std::abs(yaw) > 0.10f) {
+                return stop_on_failure("Chassis deviated from the forward step");
+            }
+            forward_before_brake = forward;
+            speed_before_brake = current_velocity.vx;
+            if (forward >= command.target_distance_m - brake_lead) {
+                reached_brake_distance = true;
+                break;
+            }
+        }
         if (chassis_set_velocity(chassis, &velocity) != CHASSIS_OK) {
             std::cerr << "[MobileBase] chassis_set_velocity failed"
                     << std::endl;
+            if (can_move) return stop_on_failure("Chassis velocity command failed");
             Brake();
             return GraspResult::MOVE_FAILED;
         }
 
+        if (operator_holding) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            continue;
+        }
         const auto now = std::chrono::steady_clock::now();
         const auto remaining =
             std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -417,16 +555,22 @@ GraspResult MobileBaseController::Execute(
             break;
         }
         std::this_thread::sleep_for(
-            std::min(std::chrono::milliseconds(50), remaining));
+            std::min(std::chrono::milliseconds(distance_control ? 20 : 50), remaining));
     }
-
-    Brake();
-    std::this_thread::sleep_for(std::chrono::milliseconds(config_.settle_ms));
 
     chassis_velocity_t after_velocity = {};
     chassis_pose_t after_pose = {};
     std::optional<MobileBaseOdometry> after_odom;
-    if (ReadOdom(chassis, after_velocity, after_pose)) {
+    bool have_after_odom = false;
+    if (can_move) {
+        have_after_odom = brake_and_confirm(after_velocity, after_pose);
+        if (!have_after_odom) return fail_guarded_motion("Forward step ended", false);
+    } else {
+        Brake();
+        std::this_thread::sleep_for(std::chrono::milliseconds(config_.settle_ms));
+        have_after_odom = feedback(after_velocity, after_pose);
+    }
+    if (have_after_odom) {
         PrintOdom("after", after_velocity, after_pose);
         after_odom = MobileBaseOdometry{
             after_pose.x, after_pose.y, after_pose.yaw};
@@ -439,8 +583,36 @@ GraspResult MobileBaseController::Execute(
         }
     }
 
-    const MobileBaseMotionReport report = EvaluateMobileBaseMotion(
+    MobileBaseMotionReport report = EvaluateMobileBaseMotion(
         config_, command, before_odom, after_odom);
+    if (turning && report.odometry_available) {
+        const float half_difference = command.angular_z * config_.wheel_base * 0.5f;
+        std::cout << "[Timing] stage=TURN_WHEELS duration_ms=" << command.duration_ms
+                    << " left_target_mps=" << (command.linear_x - half_difference) * config_.left_wheel_gain
+                    << " right_target_mps=" << command.linear_x + half_difference
+                    << " left_peak_mps=" << left_peak << " right_peak_mps=" << right_peak
+                    << " forward_m=" << report.forward_m << " yaw_rad=" << report.yaw_rad << std::endl;
+    }
+    if (distance_control) {
+        constexpr float kDistanceToleranceM = 0.015f;
+        const float error_m = report.signed_progress - command.target_distance_m;
+        report.braking_travel_m = std::max(0.0f, report.forward_m - forward_before_brake);
+        std::ostringstream measurement;
+        measurement << std::fixed << std::setprecision(4)
+                    << "target_m=" << command.target_distance_m
+                    << " measured_m=" << report.signed_progress
+                    << " error_m=" << error_m << " tolerance_m=" << kDistanceToleranceM
+                    << " lateral_m=" << report.lateral_m << " yaw_rad=" << report.yaw_rad
+                    << " forward_before_brake_m=" << forward_before_brake
+                    << " speed_before_brake_mps=" << speed_before_brake
+                    << " brake_trigger=" << (reached_brake_distance ? "distance" : "deadline");
+        std::cout << "[Timing] stage=PICKUP_ODOMETRY " << measurement.str() << std::endl;
+        if (std::abs(error_m) > kDistanceToleranceM) {
+            const char* reason = error_m > 0.0f ? "Chassis overshot the forward step"
+                                                : "Chassis stopped short of the forward step";
+            report.detail = std::string(reason) + " after confirmed stop. " + measurement.str();
+        }
+    }
     SetLastMotionReport(report);
     std::cout << "[MobileBase] Motion report: odom="
             << (report.odometry_available ? "available" : "unavailable")
@@ -473,12 +645,13 @@ void MobileBaseController::SetLastMotionReport(
     last_motion_report_ = report;
 }
 
-void MobileBaseController::Brake() {
+bool MobileBaseController::Brake() {
 #ifdef HAVE_CHASSIS
     if (chassis_) {
-        chassis_brake(static_cast<chassis_dev*>(chassis_));
+        return chassis_brake(static_cast<chassis_dev*>(chassis_)) == CHASSIS_OK;
     }
 #endif
+    return false;
 }
 
 }  // namespace perceptive_grasp

@@ -72,6 +72,7 @@ public:
     * @param[out] base_point 基坐标系点 [x, y, z] (米)
     */
     void CameraToBase(const float cam_point[3], float base_point[3]) const;
+    cv::Point3f BaseToCamera(const cv::Point3f& point) const;
 
     /**
     * @brief 生成顶抓姿态
@@ -93,6 +94,7 @@ public:
     /**
     * @brief 更新手眼标定参数 (运行时可调)
     */
+    void UpdateCameraTransform(const cv::Matx44d& transform);
     void UpdateCalibration(const std::array<float, 3>& translation,
                             const std::array<float, 3>& rotation);
 

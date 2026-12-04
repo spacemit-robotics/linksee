@@ -162,6 +162,38 @@ manipulation::EffectorState ExecutorDevice::ReadGripper() {
     }
 }
 
+std::string ExecutorDevice::PickupDriveBlocker() {
+    const auto arm = ReadArm();
+    if (!arm.enabled) return "arm torque is disabled";
+    if (!arm.position_mode) return "arm is outside position control mode";
+    if (arm.moving || arm.command_active) return "arm motion is still active";
+    if (arm.joint_reference_verified != true) return "arm joint reference is unverified";
+    if (arm.joints_rad.size() != joints_.size() ||
+        (!arm.controller_limits.empty() && arm.controller_limits.size() != joints_.size())) {
+        return "arm joint feedback is incomplete";
+    }
+    for (size_t i = 0; i < arm.controller_limits.size(); ++i) {
+        const auto& limit = arm.controller_limits[i];
+        const double position = arm.joints_rad[i];
+        if (!(position >= limit.minimum_rad && position <= limit.maximum_rad)) {
+            return joints_[i] + " at " + std::to_string(position) + " rad, controller travel " +
+                std::to_string(limit.minimum_rad) + ".." + std::to_string(limit.maximum_rad) + " rad";
+        }
+    }
+    const auto jaw = ReadGripper();  // Requires fresh position, load and holding feedback.
+    if (jaw.enabled != true) return "gripper torque is unconfirmed or disabled";
+    if (jaw.moving || jaw.command_active) return "gripper motion is still active";
+    if (jaw.holding == true) return "gripper reports a held object";
+    if (std::abs(jaw.loads.front()) >= 0.10) {
+        return "gripper load " + std::to_string(jaw.loads.front()) + " exceeds the empty-gripper range";
+    }
+    if (!(jaw.positions.front() <= 0.08)) {
+        return "夹爪开度 " + std::to_string(jaw.positions.front()) +
+            "，起步要求 ≤ 0.08。确认夹爪内为空、手已离开后，闭合夹爪再启动抓取";
+    }
+    return {};
+}
+
 void ExecutorDevice::FollowArm(const std::vector<float>& joints, double speed_scale) {
     std::lock_guard<std::recursive_mutex> guard(mutex_);
     if (failed_) throw std::runtime_error(kLatched);

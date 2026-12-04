@@ -20,12 +20,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../chassis_core.h"
@@ -40,6 +43,7 @@
 
 struct uart_diff_priv {
     int fd;
+    uint64_t feedback_ns;
 
     /* UART-specific config */
     const char *dev_path;
@@ -49,6 +53,8 @@ struct uart_diff_priv {
     float target_vx;
     float target_wz;
     pthread_mutex_t vel_lock;
+    bool tx_fault;
+    atomic_bool rx_running;
 
     /* Wheel speed from feedback (m/s) */
     float wheel_left_mps;
@@ -87,7 +93,7 @@ static speed_t baud_to_speed(uint32_t baud) {
 }
 
 static int serial_open(const char *path, uint32_t baud) {
-    int fd = open(path, O_RDWR | O_NOCTTY | O_CLOEXEC);
+    int fd = open(path, O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         printf("[CHASSIS-UART-DIFF] Failed to open %s: %s\n",
                 path, strerror(errno));
@@ -112,9 +118,9 @@ static int serial_open(const char *path, uint32_t baud) {
     tio.c_cflag &= ~CSTOPB;
     tio.c_cflag |= CLOCAL | CREAD;
 
-    /* Non-blocking read with timeout */
+    /* Bound waiting with poll in the receive thread. Writes must not block a brake. */
     tio.c_cc[VMIN] = 0;
-    tio.c_cc[VTIME] = 1;
+    tio.c_cc[VTIME] = 0;
 
     if (tcsetattr(fd, TCSANOW, &tio) < 0) {
         close(fd);
@@ -136,7 +142,7 @@ static void velocity_to_cmd(float v, float wheel_diam, int *out_dir,
     *out_speed = fabsf(v) / (M_PI * wheel_diam);
 }
 
-static float parse_motor_field(const char *field, float diam) {
+static bool parse_motor_field(const char *field, float diam, float *velocity) {
     const char *items[16];
     int count = 0;
     char buf[128];
@@ -151,35 +157,37 @@ static float parse_motor_field(const char *field, float diam) {
     }
 
     if (count < 3)
-        return 0.0f;
+        return false;
 
-    float speed_revs = atof(items[count - 3]);
-    int dir = atoi(items[count - 2]);
+    char *speed_end = NULL, *dir_end = NULL;
+    float speed_revs = strtof(items[count - 3], &speed_end);
+    long dir = strtol(items[count - 2], &dir_end, 10);
+    if (speed_end == items[count - 3] || *speed_end || !isfinite(speed_revs) ||
+        speed_revs < 0 || dir_end == items[count - 2] || *dir_end || dir < 0 || dir > 2) {
+        return false;
+    }
 
+    if (dir == 0 && speed_revs > 0.0f)
+        return false;
     if (dir == 2)
         speed_revs = -speed_revs;
-    else if (dir == 0)
-        speed_revs = 0.0f;
 
-    return speed_revs * M_PI * diam;
+    *velocity = speed_revs * M_PI * diam;
+    return true;
 }
 
 /* Forward declaration */
-static int uart_diff_set_velocity(struct chassis_dev *dev,
-        const chassis_velocity_t *vel);
+static int uart_diff_brake(struct chassis_dev *dev);
 
 /* ==========================================================================
  * Send Command
  * ========================================================================== */
 
-static int send_velocity_cmd(struct chassis_dev *dev) {
+/* Keep the target snapshot and the serial write under the same lock. */
+static int send_velocity_cmd_locked(struct chassis_dev *dev) {
     struct uart_diff_priv *priv = dev->priv_data;
-    float vx, wz;
-
-    pthread_mutex_lock(&priv->vel_lock);
-    vx = priv->target_vx;
-    wz = priv->target_wz;
-    pthread_mutex_unlock(&priv->vel_lock);
+    float vx = priv->target_vx;
+    float wz = priv->target_wz;
 
     float wheel_base = dev->config.wheel_base;
     float wheel_diam = dev->config.wheel_diameter;
@@ -201,15 +209,21 @@ static int send_velocity_cmd(struct chassis_dev *dev) {
     int len = snprintf(cmd, sizeof(cmd), "%d,%.2f;%d,%.2f\n",
             dir_l, spd_l, dir_r, spd_r);
 
-    if (priv->fd >= 0 && len > 0) {
-        ssize_t written = write(priv->fd, cmd, len);
-        if (written < 0) {
-            printf("[CHASSIS-UART-DIFF] Write error: %s\n", strerror(errno));
-            return -1;
+    if (priv->fd < 0 || len <= 0 || (size_t)len >= sizeof(cmd))
+        return CHASSIS_ERR_CONNECT;
+    ssize_t written = write(priv->fd, cmd, (size_t)len);
+    if (written != len) {
+        if (!priv->tx_fault) {
+            fprintf(stderr, "[CHASSIS-UART-DIFF] Incomplete velocity write: %s\n",
+                    written < 0 ? strerror(errno) : "short frame");
         }
+        priv->tx_fault = true;
+        priv->target_vx = 0.0f;
+        priv->target_wz = 0.0f;
+        return CHASSIS_ERR_CONNECT;
     }
 
-    return 0;
+    return CHASSIS_OK;
 }
 
 /* ==========================================================================
@@ -231,6 +245,7 @@ static void update_odometry(struct chassis_dev *dev, float dt) {
     dev->cur_vel.vx = v;
     dev->cur_vel.vy = 0.0f;
     dev->cur_vel.wz = w;
+    dev->odom_feedback_ns = priv->feedback_ns;
 
     dev->cur_pose.yaw += w * dt;
     dev->cur_pose.x += v * cosf(dev->cur_pose.yaw) * dt;
@@ -259,11 +274,18 @@ static void parse_feedback_line(struct chassis_dev *dev, const char *line) {
     if (count < 2)
         return;
 
-    float v_l = parse_motor_field(fields[count - 2], wheel_diam);
-    float v_r = parse_motor_field(fields[count - 1], wheel_diam);
+    float v_l = 0.0f, v_r = 0.0f;
+    if (!parse_motor_field(fields[count - 2], wheel_diam, &v_l) ||
+        !parse_motor_field(fields[count - 1], wheel_diam, &v_r)) {
+        return;
+    }
 
     priv->wheel_left_mps = v_l;
     priv->wheel_right_mps = v_r;
+    struct timespec received = {0};
+    if (clock_gettime(CLOCK_MONOTONIC, &received) == 0) {
+        priv->feedback_ns = (uint64_t)received.tv_sec * 1000000000 + received.tv_nsec;
+    }
 }
 
 static void *rx_thread_func(void *arg) {
@@ -279,8 +301,17 @@ static void *rx_thread_func(void *arg) {
 
     printf("[CHASSIS-UART-DIFF] RX thread started\n");
 
-    while (dev->running) {
-        if (priv->fd >= 0) {
+    struct pollfd input = {.fd = priv->fd, .events = POLLIN};
+    while (atomic_load(&priv->rx_running)) {
+        int ready = poll(&input, 1, 20);
+        if (ready > 0 && (input.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            pthread_mutex_lock(&priv->vel_lock);
+            priv->tx_fault = true;
+            pthread_mutex_unlock(&priv->vel_lock);
+            uart_diff_brake(dev);
+            break;
+        }
+        if (ready > 0 && (input.revents & POLLIN)) {
             ssize_t n = read(priv->fd, buf + buf_pos, sizeof(buf) - buf_pos - 1);
             if (n > 0) {
                 buf_pos += n;
@@ -316,11 +347,12 @@ static void *rx_thread_func(void *arg) {
                 (now.tv_usec - last_send.tv_usec) / 1e6f;
 
         if (send_dt >= priv->send_interval_ms / 1000.0f) {
-            send_velocity_cmd(dev);
+            pthread_mutex_lock(&priv->vel_lock);
+            send_velocity_cmd_locked(dev);
+            pthread_mutex_unlock(&priv->vel_lock);
             last_send = now;
         }
 
-        usleep(1000);
     }
 
     printf("[CHASSIS-UART-DIFF] RX thread stopped\n");
@@ -338,6 +370,7 @@ static int uart_diff_init(struct chassis_dev *dev) {
         priv->fd = serial_open(priv->dev_path, priv->baud);
         if (priv->fd < 0) {
             printf("[CHASSIS-UART-DIFF] Failed to open serial port\n");
+            return CHASSIS_ERR_CONNECT;
         }
     }
 
@@ -351,13 +384,16 @@ static int uart_diff_init(struct chassis_dev *dev) {
 }
 
 static int uart_diff_start(struct chassis_dev *dev) {
+    struct uart_diff_priv *priv = dev->priv_data;
     dev->running = true;
+    atomic_store(&priv->rx_running, true);
 
     int ret = pthread_create(&dev->rx_thread, NULL, rx_thread_func, dev);
     if (ret != 0) {
         printf("[CHASSIS-UART-DIFF] Failed to create RX thread: %s\n",
                 strerror(ret));
         dev->running = false;
+        atomic_store(&priv->rx_running, false);
         return CHASSIS_ERR_ALLOC;
     }
 
@@ -366,9 +402,9 @@ static int uart_diff_start(struct chassis_dev *dev) {
 }
 
 static int uart_diff_stop(struct chassis_dev *dev) {
-    chassis_velocity_t zero = {0.0f, 0.0f, 0.0f};
-    uart_diff_set_velocity(dev, &zero);
-
+    struct uart_diff_priv *priv = dev->priv_data;
+    uart_diff_brake(dev);
+    atomic_store(&priv->rx_running, false);
     dev->running = false;
 
     if (dev->rx_thread) {
@@ -377,7 +413,7 @@ static int uart_diff_stop(struct chassis_dev *dev) {
     }
 
     printf("[CHASSIS-UART-DIFF] Stopped\n");
-    return CHASSIS_OK;
+    return uart_diff_brake(dev);
 }
 
 static int uart_diff_set_velocity(struct chassis_dev *dev,
@@ -385,17 +421,24 @@ static int uart_diff_set_velocity(struct chassis_dev *dev,
     struct uart_diff_priv *priv = dev->priv_data;
 
     pthread_mutex_lock(&priv->vel_lock);
-    priv->target_vx = vel->vx;
-    priv->target_wz = vel->wz;
+    int result = priv->tx_fault ? CHASSIS_ERR_CONNECT : CHASSIS_OK;
+    if (result == CHASSIS_OK) {
+        priv->target_vx = vel->vx;
+        priv->target_wz = vel->wz;
+    }
     pthread_mutex_unlock(&priv->vel_lock);
 
-    return CHASSIS_OK;
+    return result;
 }
 
-static void uart_diff_brake(struct chassis_dev *dev) {
-    chassis_velocity_t zero = {0.0f, 0.0f, 0.0f};
-    uart_diff_set_velocity(dev, &zero);
-    send_velocity_cmd(dev);
+static int uart_diff_brake(struct chassis_dev *dev) {
+    struct uart_diff_priv *priv = dev->priv_data;
+    pthread_mutex_lock(&priv->vel_lock);
+    priv->target_vx = 0.0f;
+    priv->target_wz = 0.0f;
+    int result = send_velocity_cmd_locked(dev);
+    pthread_mutex_unlock(&priv->vel_lock);
+    return result;
 }
 
 static void uart_diff_free(struct chassis_dev *dev) {
@@ -459,10 +502,11 @@ uart_diff_create(const char *name, const struct chassis_config *config) {
     priv->send_interval_ms = 50;  /* 20Hz */
 
     pthread_mutex_init(&priv->vel_lock, NULL);
+    atomic_init(&priv->rx_running, false);
 
     /* Initialize and start */
     if (uart_diff_init(dev) != CHASSIS_OK) {
-        chassis_dev_free_default(dev);
+        uart_diff_free(dev);
         return NULL;
     }
 

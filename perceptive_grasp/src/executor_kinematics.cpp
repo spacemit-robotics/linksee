@@ -6,7 +6,9 @@
 #include "executor_kinematics.h"
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>  // NOLINT(build/c++17)
+#include <sstream>
 #include <stdexcept>
 
 #include <yaml-cpp/yaml.h>
@@ -53,6 +55,45 @@ int ExecutorKinematics::Forward(const PlanningJoints& joints, PlanningPose* pose
         *pose = {result.x, result.y, result.z, result.qw, result.qx, result.qy, result.qz};
         return kKinematicsOk;
     } catch (...) { return -1; }
+}
+
+bool ExecutorKinematics::MatchesSo101PlacePose(
+    const std::vector<float>& measured, const std::vector<float>& target,
+    float joint_tolerance_rad, std::string& detail) const {
+    constexpr double kMaxWristRollRad = 0.15;
+    constexpr double kMaxTipDistanceM = 0.008;
+    constexpr double kMaxTipAngleRad = 8.0 * 3.141592653589793 / 180.0;
+    static const std::vector<std::string> kSo101Joints{
+        "shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"};
+    if (solver_->JointNames() != kSo101Joints ||
+        measured.size() != 5 || target.size() != 5) {
+        detail = "SO101 five-axis wrist-roll model required";
+        return false;
+    }
+    PlanningJoints actual{}, goal{};
+    actual.count = goal.count = 5;
+    for (size_t i = 0; i < target.size(); ++i) {
+        actual.q[i] = measured[i];
+        goal.q[i] = target[i];
+        const double error = std::abs(actual.q[i] - goal.q[i]);
+        if (!(error <= (i == 4 ? kMaxWristRollRad : joint_tolerance_rad))) {
+            detail = solver_->JointNames()[i] + " error_rad=" + std::to_string(error);
+            return false;
+        }
+    }
+    PlanningPose a{}, b{};
+    if (Forward(actual, &a) != kKinematicsOk || Forward(goal, &b) != kKinematicsOk) {
+        detail = "place forward kinematics unavailable";
+        return false;
+    }
+    const double distance = std::hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+    const double dot = a.qw * b.qw + a.qx * b.qx + a.qy * b.qy + a.qz * b.qz;
+    const double angle = 2 * std::acos(std::clamp(std::abs(dot), 0.0, 1.0));
+    std::ostringstream out;
+    out << "wrist_roll_error_rad=" << std::abs(actual.q[4] - goal.q[4])
+        << " tip_error_m=" << distance << " tip_angle_rad=" << angle;
+    detail = out.str();
+    return distance <= kMaxTipDistanceM && angle <= kMaxTipAngleRad;
 }
 
 int ExecutorKinematics::Inverse(const PlanningPose& target, const PlanningJoints* seed,

@@ -58,7 +58,9 @@ grasp:
     grasp_depth: 0.015
     gripper_offset: 0.0
     grasp_point_x_ratio: 1.0
-    position_source: "mask_depth"
+    position_source: "point_cloud_sections"
+    fixed_jaw_contour_limit_m: 0.005  # 按下探高度对照轮廓，最多额外外移 5 mm
+    fixed_jaw_edge_offset_m: 0.001  # 固定爪相对截面侧缘的偏移，正值向外，单位米
     safe_mask_interior: false
     support_plane_occlusion_recovery: false
     support_plane_height_anchor: false

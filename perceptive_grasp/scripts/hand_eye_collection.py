@@ -5,11 +5,13 @@
 
 from contextlib import ExitStack
 import copy
+from functools import partial
 import hashlib
 import json
 import math
 from pathlib import Path
 import shutil
+import sys
 import time
 
 import numpy as np
@@ -25,11 +27,19 @@ from spacemit_manipulation.calibration_session import (
     solve_session,
 )
 from spacemit_manipulation.charuco_sampler import write_image_new
+from spacemit_manipulation.hand_eye import validate_report
 from spacemit_manipulation.sampling import FeedbackPort, capture_sample
 from spacemit_manipulation.urdf_fk import UrdfKinematics
 from spacemit_manipulation.workbench import save_new
 
 import calibrate_hand_eye as application
+from camera_pitch import (
+    PitchController,
+    PitchServo,
+    capture_manual_position,
+    confirm_torque_release,
+    load_config,
+)
 
 
 def resolve_file(value, directory, *, preserve_reference=False):
@@ -224,7 +234,11 @@ def check_joint_reference(client, operator_confirmed):
     return {"driver_verified": reference, "operator_confirmed": reference is None}
 
 
-def read_tool_position(client, expected=None):
+class ToolPositionChanged(ValueError):
+    """The gripper opening differs from the reference for this capture."""
+
+
+def read_tool_position(client, *references):
     """Keep a measured tool's board attachment unchanged throughout the session."""
     state = client.state()
     if any(
@@ -237,16 +251,24 @@ def read_tool_position(client, expected=None):
     ):
         raise ValueError("end effector must remain stationary and healthy during calibration")
     if state.get("effector_feedback") != "position":
+        if any(reference is not None for reference in references):
+            raise ValueError("end-effector position feedback was lost during calibration")
         return None
     positions = state.get("effector_positions", [])
     if not positions or not np.isfinite(positions).all():
         raise ValueError("invalid end-effector position feedback")
-    if expected is not None and (
-        len(positions) != len(expected) or np.max(np.abs(np.asarray(positions) - expected)) > 0.001
-    ):
-        raise ValueError(
-            "end-effector position changed; the target must stay rigid to the model tip"
-        )
+    for reference in references:
+        if reference is None:
+            continue
+        if len(positions) != len(reference):
+            raise ValueError("end-effector position feedback dimension changed")
+        if np.max(np.abs(np.asarray(positions) - reference)) > 0.001:
+            expected = ", ".join(f"{value:.3%}" for value in reference)
+            actual = ", ".join(f"{value:.3%}" for value in positions)
+            raise ToolPositionChanged(
+                f"夹爪当前开度 {actual}，要求 {expected}。恢复开度并确认标定板未移位后重试。"
+                "标定板若已移位，输入 q 结束并重新采集。"
+            )
     return list(positions)
 
 
@@ -264,6 +286,49 @@ def parse_capture_answer(answer):
     if text.upper() == "CAPTURE":
         return "capture"
     return None
+
+
+def open_camera_pitch(resources, args, plan_path, *, profile=None):
+    settings = (
+        [profile[key] for key in ("port", "servo_id", "baud")]
+        if profile is not None
+        else getattr(args, "camera_pitch", None)
+    )
+    if not settings:
+        return None
+    port = Path(settings[0])
+    if not port.is_absolute():
+        raise ValueError("camera pitch requires an absolute serial port path")
+    device = yaml.safe_load(plan_path.read_text())["device"]
+    plan_ports = [
+        role.get("options", {}).get("port")
+        for role in (device, device.get("arm") or {}, device.get("effector") or {})
+    ]
+    config = yaml.safe_load(Path(args.config).read_text())
+    plan_ports.append((config.get("mobile_base") or {}).get("dev_path"))
+    port = port.resolve()
+    if any(
+        port == Path(application.expand_config_path(value)).resolve()
+        for value in plan_ports if value
+    ):
+        raise ValueError("camera pitch requires a dedicated port, separate from arm and chassis")
+    servo = PitchController if profile is not None else PitchServo
+    return resources.enter_context(servo(*settings))
+
+
+def camera_pitch_center_start(pitch, bounds):
+    low, high = bounds
+    while not low <= (start := pitch.stable_position()) <= high:
+        detail = f"云台当前位置 {start} ticks 超出示教行程 {low}–{high} ticks。"
+        if not sys.stdin.isatty() or not pitch.torque_released():
+            raise ValueError(detail + "确认云台扭矩已解除，托住相机并移回示教行程后重试。")
+        try:
+            answer = input(detail + "托住相机并移回行程，停稳后按 Enter，输入 q 退出：")
+        except EOFError:
+            answer = "q"
+        if answer.strip().lower() == "q":
+            raise RuntimeError("已取消云台定位。")
+    return start
 
 
 def collect(args):
@@ -297,15 +362,57 @@ def collect(args):
     if args.output and Path(args.output).exists():
         raise FileExistsError(str(args.output))
     fingerprints = {path: fingerprint(path, args.config) for path in files}
+    center_profile = getattr(args, "camera_pitch_center", None)
+    center = load_config(center_profile) if center_profile else None
+    requested_pitch = getattr(args, "camera_pitch_target", None)
+    if center:
+        low, high = center[1]
+        if requested_pitch == "manual":
+            if not sys.stdin.isatty():
+                raise ValueError("手动设置云台角度需要交互终端。")
+        elif requested_pitch is not None and not low <= requested_pitch <= high:
+            raise ValueError(f"云台目标 {requested_pitch} ticks 超出示教行程 {low}–{high} ticks。")
     with ExitStack() as resources:
+        pitch = open_camera_pitch(resources, args, plan_path)
+        read_pitch = pitch.stationary_ticks if pitch else None
+        reference_ticks = read_pitch() if read_pitch else None
         camera = application._create_pipeline_camera(config, backend, args.las2_video_device, None)
         resources.callback(camera.stop)
         identity = camera_identity(camera, config, backend)
+        if center:
+            profile, bounds, speed, _ = center
+            pitch = open_camera_pitch(resources, args, plan_path, profile=profile)
+            if requested_pitch == "manual":
+                if not confirm_torque_release(pitch, allow_release=True):
+                    raise RuntimeError("已取消手动设置云台角度。")
+                position = capture_manual_position(
+                    pitch,
+                    f"把云台调到所需角度（{bounds[0]}–{bounds[1]} ticks），"
+                    "停稳后按 Enter 确认，输入 q 退出：",
+                    bounds=bounds,
+                )
+                if position is None:
+                    raise RuntimeError("已取消手动设置云台角度。")
+            start = camera_pitch_center_start(pitch, bounds)
+            if requested_pitch == "manual":
+                target = start
+            elif requested_pitch is None:
+                target = sum(bounds) // 2
+            else:
+                target = requested_pitch
+            arrived = pitch.move(start, target, bounds, speed, hold=True)
+            read_pitch = partial(pitch.holding_ticks, target, bounds)
+            reference_ticks = read_pitch(arrived)
+            print(f"云台位置已保持，目标 {target} ticks，实测 {reference_ticks} ticks。")
         provenance = {
             "camera": identity,
             "board": detector.cfg,
             "resource_sha256": list(fingerprints.values()),
         }
+        if pitch:
+            provenance["camera"] = dict(
+                identity, pitch=dict(pitch.identity(), reference_ticks=reference_ticks)
+            )
         device = device_identity(plan_path, model_path, installation_id=args.installation_id)
         device["pipeline_sha256"] = config_identity(args.config)
         device["calibration_resources_sha256"] = [fingerprints[path] for path in calibration_files]
@@ -334,17 +441,26 @@ def collect(args):
                     raise ValueError(
                         "driver-verified calibration requires explicit calibration_resources"
                     )
-                sample_tool_position = read_tool_position(client, tool_position)
-                port = FeedbackPort(client, model)
-                if args.capture_settle_ms:
-                    time.sleep(args.capture_settle_ms / 1000.0)
                 try:
-                    record, image, annotated = capture_sample(port, camera, detector)
-                except ValueError as error:
+                    sample_tool_position = read_tool_position(client, tool_position)
+                    port = FeedbackPort(client, model)
+                    if args.capture_settle_ms:
+                        time.sleep(args.capture_settle_ms / 1000.0)
+                    try:
+                        if read_pitch:
+                            before_ticks = read_pitch(reference_ticks)
+                        record, image, annotated = capture_sample(port, camera, detector)
+                        if read_pitch:
+                            after_ticks = read_pitch(reference_ticks, before_ticks)
+                            record["camera_pitch_ticks"] = [before_ticks, after_ticks]
+                    except ValueError as error:
+                        print(f"样本未收录：{error}")
+                        continue
+                    check_resources(fingerprints, args.config)
+                    read_tool_position(client, sample_tool_position, tool_position)
+                except ToolPositionChanged as error:
                     print(f"样本未收录：{error}")
                     continue
-                check_resources(fingerprints, args.config)
-                read_tool_position(client, sample_tool_position)
                 if camera_identity(camera, config, backend) != identity:
                     raise ValueError("camera identity or intrinsics changed during collection")
                 pose = np.asarray(record["T_base_flange"])
@@ -358,6 +474,8 @@ def collect(args):
                 if not accepted:
                     print("样本未收录：" + "; ".join(quality["reject_reasons"]))
                     continue
+                if pitch and quality["warnings"]:
+                    print("采样提示 " + "，".join(quality["warnings"]))
                 prefix = output / f"sample_{len(session.samples):04d}"
                 write_image_new(f"{prefix}.png", image)
                 write_image_new(f"{prefix}_detected.png", annotated)
@@ -372,7 +490,8 @@ def collect(args):
                     extra.mkdir(parents=True, exist_ok=True)
                     write_image_new(extra / (prefix.name + "_detected.png"), annotated)
                 session.append(record)
-                tool_position = sample_tool_position
+                if tool_position is None:
+                    tool_position = sample_tool_position
                 accepted_poses.append(pose)
                 print(f"已采集 {len(session.samples)}/{args.num_poses}")
         check_resources(fingerprints, args.config)
@@ -450,10 +569,25 @@ def solve_collection(args, directory):
     if installation != args.installation_id:
         raise ValueError("dataset belongs to a different installation")
     backend = application._resolve_dataset_camera_type(manifest, args.camera_type)
+    pitch = report["camera"].get("pitch")
+    if pitch and args.apply_config:
+        raise ValueError("pitch-specific calibration cannot replace fixed-camera settings")
     if args.apply_config:
         validate_apply_target(args, report, backend)
     destination = Path(args.output) if args.output else Path(directory) / "result.json"
+    if pitch:
+        try:
+            validate_report(report)
+        except ValueError:
+            rejected = destination.with_suffix(".rejected.json")
+            if not rejected.exists():
+                save_new(rejected, report)
+            print(f"未达标的手眼报告保存在 {rejected}", file=sys.stderr)
+            raise
     save_new(destination, report)
+    if pitch:
+        print(f"俯仰位置 {pitch['reference_ticks']} ticks 的标定结果：{destination}")
+        return
     fragment = Path(directory) / "perceptive_calibration.json"
     export_perceptive(report, fragment, backend, installation)
     if args.apply_config:

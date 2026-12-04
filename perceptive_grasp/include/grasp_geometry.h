@@ -11,6 +11,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -32,6 +33,9 @@ const char* GraspStrategyName(GraspStrategy strategy);
 
 struct GraspGeometryConfig {
     std::string strategy = "auto";
+    bool fixed_jaw_sections = false;
+    float fixed_jaw_edge_offset_m = -0.003f;
+    float fixed_jaw_contour_limit_m = 0.0f;
     int sample_stride = 2;
     int max_object_points = 4000;
     int min_object_points = 80;
@@ -58,6 +62,21 @@ struct GraspGeometryConfig {
     float finger_half_height_m = 0.012f;
     int planning_timeout_ms = 350;
     int perception_budget_ms = 500;
+};
+
+struct GraspSection3D {
+    float fraction = 0.5f;
+    cv::Point3f center;
+    cv::Point3f low;
+    cv::Point3f high;
+    float width_m = 0.0f;
+    int samples = 0;
+
+    // Positive offsets point away from the object along the measured section.
+    float FixedJawOffset(float requested_m) const;
+    cv::Point3f FixedJawPoint(bool high_is_fixed, float offset_m) const;
+    float RequiredOpening(float padding_m, float offset_m) const;
+    static float ContourExtension(float limit_m, const std::function<bool(float)>& inside);
 };
 
 struct TablePlane {
@@ -114,6 +133,7 @@ struct GraspGeometryResult {
     float center_depth_mm = NAN;
     std::int64_t elapsed_ms = 0;
     std::string error;
+    bool object_points_from_silhouette = false;
 };
 
 /**
@@ -164,6 +184,9 @@ public:
         const GraspGeometryConfig& config,
         const GraspPlannerConfig& planner_config,
         std::optional<GraspStrategy> locked_strategy = std::nullopt);
+
+    static std::vector<GraspSection3D> SampleTopSections(
+        const GraspGeometryResult& result);
 
 private:
     GraspGeometryConfig config_;

@@ -15,6 +15,7 @@ const char* PipelineStateName(PipelineState state) {
         case PipelineState::IDLE: return "IDLE";
         case PipelineState::OBSERVING: return "OBSERVING";
         case PipelineState::DETECTING: return "DETECTING";
+        case PipelineState::PICKUP_POSITIONING: return "PICKUP_POSITIONING";
         case PipelineState::PLANNING: return "PLANNING";
         case PipelineState::BASE_ALIGNING: return "BASE_ALIGNING";
         case PipelineState::APPROACHING: return "APPROACHING";

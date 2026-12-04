@@ -36,6 +36,8 @@ public:
     int Count() const;
     int Limits(double* lower, double* upper) const;
     int Forward(const PlanningJoints& joints, PlanningPose* pose) const;
+    bool MatchesSo101PlacePose(const std::vector<float>& measured, const std::vector<float>& target,
+                                float joint_tolerance_rad, std::string& detail) const;
     int Inverse(const PlanningPose& target, const PlanningJoints* seed,
                 const PlanningInverseOptions* options, PlanningJoints* result) const;
     const std::string& UrdfPath() const;

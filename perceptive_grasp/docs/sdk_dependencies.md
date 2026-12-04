@@ -92,18 +92,9 @@ deactivate
 
 `mm` 构建当前组件并把公共头文件和动态库安装到 `~/spacemit_robot/output/staging`。编译 C++ 组件不需要虚拟环境；新开终端不会自动激活 venv，无需处理。
 
-### 4.1 构建底盘控制组件
+### 4.1 底盘控制组件
 
-提供 UART 和 RPMsg 驱动，供 pipeline 执行短距离前进、后退和原地转向：
-
-```bash
-cd ~/spacemit_robot
-source build/envsetup.sh
-cd components/control/base
-mm
-```
-
-确认产物：`output/staging/include/chassis.h` 与 `output/staging/lib/libchassis.so`。
+Linksee 随抓取应用编译 `src/chassis/` 中的 UART 底盘驱动，无需单独构建 `components/control/base`。
 
 ### 4.2 构建视觉推理组件
 
@@ -127,6 +118,8 @@ mm -- -C "$SROBOTIS_ROOT/application/ros2/linksee/perceptive_grasp/cmake/vision-
 ```bash
 cd ~/spacemit_robot/components/control/manipulation
 mm --with-deps \
+  -DMANIPULATION_ENABLE_KINEMATICS_EIGEN=ON \
+  -DMANIPULATION_ENABLE_KINEMATICS_PINOCCHIO=OFF \
   -DMANIPULATION_ENABLE_MUJOCO=ON \
   -DMANIPULATION_ENABLE_SIMULATION_RENDERER=ON
 ```

@@ -129,6 +129,7 @@ void GraspPipeline::ClearAction() {
 }
 
 void GraspPipeline::BeginTaskTiming() {
+    ResetMobilePickup();
     failure_recovery_active_ = false;
     failure_recovery_succeeded_ = false;
     pending_failure_message_.clear();
@@ -150,6 +151,7 @@ void GraspPipeline::PrintTaskSummary(PipelineState terminal_state,
             << " task_ms=" << total_ms
             << " end_to_end_ms=" << initialization_elapsed_ms_ + total_ms
             << " base_align_attempts=" << base_align_attempts_
+            << (pickup_alignment_blocked_ ? " outcome=alignment_blocked" : "")
             << std::endl;
     for (const auto& timing : task_timing_.Stages()) {
         std::cout << "  [" << std::setw(2) << std::setfill('0')
@@ -171,10 +173,13 @@ void GraspPipeline::SetState(PipelineState new_state,
     const PipelineState requested_state = new_state;
     const PipelineState previous_state = state_.load();
     std::string state_message = msg;
+    if (requested_state == PipelineState::ERROR && pickup_recheck_pending_) {
+        stop_without_arm_recovery_ = true;
+    }
     const bool start_failure_recovery =
         requested_state == PipelineState::ERROR &&
         task_timing_.Active() && executor_ && !config_.plan_only &&
-        !failure_recovery_active_;
+        !failure_recovery_active_ && !stop_without_arm_recovery_;
     if (start_failure_recovery) {
         pending_failure_message_ =
             msg.empty() ? last_status_message_ : msg;

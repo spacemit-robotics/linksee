@@ -16,6 +16,7 @@ enum class PipelineState {
     IDLE,
     OBSERVING,
     DETECTING,
+    PICKUP_POSITIONING,
     PLANNING,
     BASE_ALIGNING,
     APPROACHING,

@@ -21,7 +21,7 @@ class MainRuntimeShutdownTest(unittest.TestCase):
         cls.source = MAIN_CPP.read_text(encoding="utf-8")
 
     def test_voice_stdin_exit_forces_process_after_cleanup(self):
-        run_index = self.source.index("g_pipeline->Run([]()")
+        run_index = self.source.index("g_pipeline->Run(")
         return_index = self.source.index("return exit_code;", run_index)
         body = self.source[run_index:return_index]
         self.assertIn("voice_stdin", body)
@@ -74,8 +74,8 @@ class MainRuntimeShutdownTest(unittest.TestCase):
 
     def test_run_polls_signal_outside_handler(self):
         self.assertIn(
-            "g_pipeline->Run([]() {\n"
-            "        return g_shutdown_signal != 0;\n"
+            "g_pipeline->Run([console_task]() {\n"
+            "        return g_shutdown_signal != 0 || (console_task && !ConsoleConnected());\n"
             "    });",
             self.source,
         )

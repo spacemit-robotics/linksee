@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 
 #include <opencv2/core.hpp>
 
@@ -40,6 +41,12 @@ bool SampleMaskedDepthNearPixel(const cv::Mat& depth,
                                 int requested_y,
                                 int search_radius,
                                 GraspDepthSample* sample);
+
+// Returns a measured pixel in a supported interior patch of the target mask.
+bool SampleSupportedMaskDepth(const cv::Mat& depth, const cv::Mat& input_mask,
+                                cv::Point requested, GraspDepthSample* sample,
+                                int search_radius = -1,
+                                const std::function<bool(cv::Point, uint16_t)>& usable = {});
 
 }  // namespace perceptive_grasp
 

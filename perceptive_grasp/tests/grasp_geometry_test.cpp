@@ -26,6 +26,7 @@ using perceptive_grasp::GraspGeometryPlanner;
 using perceptive_grasp::GraspGeometryResult;
 using perceptive_grasp::GraspPlanner;
 using perceptive_grasp::GraspPlannerConfig;
+using perceptive_grasp::GraspSection3D;
 using perceptive_grasp::GraspStrategy;
 using perceptive_grasp::ObjectGeometry3D;
 using perceptive_grasp::StereoCamera;
@@ -156,6 +157,68 @@ int main() {
     GraspPlannerConfig planner_config;
     planner_config.workspace.z_max = 0.30f;
     const std::vector<cv::Point3f> table = MakeTable();
+    GraspGeometryResult section_result;
+    auto& section_geometry = section_result.geometry;
+    section_geometry.valid = true;
+    section_geometry.center = {0.30f, 0.0f, 0.032f};
+    section_geometry.length_m = 0.20f;
+    section_geometry.width_m = 0.072f;
+    section_geometry.height_m = 0.032f;
+    section_geometry.table.inlier_count = 100;
+    auto& curved_surface = section_result.object_points;
+    for (int x = -50; x <= 50; ++x) {
+        const float along = x * 0.002f;
+        const float bend = 3.0f * along * along;
+        const float half_width = std::fabs(along) < 0.025f ? 0.036f : 0.021f;
+        for (int y = -10; y <= 10; ++y) {
+            curved_surface.emplace_back(0.30f + along, bend + half_width * y / 10.0f, 0.032f);
+        }
+    }
+    const auto sections = GraspGeometryPlanner::SampleTopSections(section_result);
+    if (sections.size() != 7 || sections.front().fraction != 0.50f ||
+        sections.front().samples < 12 || sections.front().width_m <= 0.06f ||
+        sections[1].width_m >= sections.front().width_m ||
+        !Near(sections.front().center.z, 0.032f, 0.001f) ||
+        !GraspGeometryPlanner::SampleTopSections(GraspGeometryResult{}).empty()) {
+        std::cerr << "3D sections did not preserve center-first order and measured aperture" << std::endl;
+        return 1;
+    }
+
+    // Reversing the fixed side must reverse the offset, including on a
+    // rotated section. Keep the same longitudinal position and surface height.
+    auto section = sections.front();
+    section.center = {0.30f, 0.01f, 0.032f};
+    const cv::Point3f outward{0.6f, 0.8f, 0.0f};
+    section.width_m = 0.030f;
+    section.high = section.center + outward * 0.015f;
+    section.low = section.center - outward * 0.015f;
+    for (bool high : {false, true}) {
+        const auto edge = high ? section.high : section.low;
+        const auto direction = high ? outward : -outward;
+        const auto original = section.FixedJawPoint(high, config.fixed_jaw_edge_offset_m);
+        const auto adjusted = section.FixedJawPoint(high, 0.001f);
+        if (cv::norm(adjusted - edge - direction * 0.001f) > 1e-6 ||
+            cv::norm(adjusted - original - direction * 0.004f) > 1e-6 ||
+            cv::norm(section.FixedJawPoint(high, 0.0f) - edge) > 1e-6) {
+            std::cerr << "incorrect fixed jaw offset from 3D section edge" << std::endl;
+            return 1;
+        }
+    }
+    if (!Near(section.RequiredOpening(0.005f, 0.001f), 0.041f, 1e-6f) ||
+        !Near(section.RequiredOpening(0.005f, -0.003f), 0.040f, 1e-6f)) {
+        std::cerr << "fixed jaw clearance missing from required opening" << std::endl;
+        return 1;
+    }
+    const auto split_mask = [](float d) { return d < 0.0019f || d > 0.003f; };
+    if (!Near(GraspSection3D::ContourExtension(0.005f, split_mask), 0.002f, 1e-6f) ||
+        GraspSection3D::ContourExtension(0.005f, [](float) { return true; }) != 0.005f ||
+        GraspSection3D::ContourExtension(0.005f, [](float) { return false; }) != 0.0f ||
+        GraspSection3D::ContourExtension(0.0f, split_mask) != 0.0f) {
+        std::cerr << "contour refinement crossed a gap or exceeded its limit" << std::endl;
+        return 1;
+    }
+    section.width_m = 0.010f;
+    if (!Near(section.FixedJawOffset(-0.003f), -0.00175f, 1e-6f)) return 1;
 
     ObjectGeometry3D tall_geometry;
     std::vector<cv::Point3f> tall_filtered;
@@ -778,6 +841,8 @@ int main() {
         sparse_container_result.geometry.height_m > 0.16f ||
         sparse_container_result.geometry.width_m < 0.06f ||
         sparse_container_result.geometry.width_m > 0.11f ||
+        !sparse_container_result.object_points_from_silhouette ||
+        !GraspGeometryPlanner::SampleTopSections(sparse_container_result).empty() ||
         !HasValidStrategy(
             sparse_container_result.candidates, GraspStrategy::SIDE)) {
         std::cerr << "sparse container silhouette geometry is invalid"

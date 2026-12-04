@@ -25,10 +25,13 @@
 
 #include <opencv2/core.hpp>
 
+#include "camera_pitch.h"
+#include "camera_view.h"
 #include "grasp_executor.h"
 #include "grasp_geometry.h"
 #include "grasp_planner.h"
 #include "mobile_base_controller.h"
+#include "mobile_pickup.h"
 #include "orientation_estimator.h"
 #include "pipeline_state.h"
 #include "pipeline_timing.h"
@@ -39,6 +42,8 @@
 
 namespace perceptive_grasp {
 
+class CameraView;
+
 /** Pipeline 事件回调 (用于外部集成，如语音反馈) */
 using PipelineCallback = std::function<void(PipelineState state,
                                             const std::string& message)>;
@@ -47,9 +52,11 @@ struct PipelineConfig {
     StereoCameraConfig camera;
     DetectorConfig detector;
     GraspPlannerConfig planner;
+    std::optional<CameraPitchCalibration> pitch_calibration;
     GraspGeometryConfig geometry;
     ExecutorConfig executor;
     MobileBaseAlignmentConfig mobile_base;
+    MobilePickupConfig mobile_pickup;
     OrientationConfig orientation;  // 夹爪方向估计配置
 
     // Pipeline 行为
@@ -63,7 +70,7 @@ struct PipelineConfig {
     int target_missing_frames = 20; // 指定目标连续未检出多少帧后报不存在
     // Top-grasp pixel offset: 0=center, 1=short-axis edge.
     float top_grasp_point_x_ratio = 0.5f;
-    // Top position source: mask_depth or projected_geometry_center.
+    // Top position source: mask_depth, projected_geometry_center or point_cloud_sections.
     std::string top_position_source = "mask_depth";
     float top_projected_center_blend = 1.0f;
     float top_sparse_projected_center_blend = 1.0f;
@@ -76,6 +83,11 @@ struct PipelineConfig {
     // 抓取调试数据保存
     bool save_debug_data = true;
     std::string debug_output_dir = "../debug_grasp_runs";
+    std::string camera_view_directory;
+    bool console_task = false;  // The console restores its preview after this single task.
+    bool console_standby = false;
+    bool camera_preview_only = false;
+    std::string camera_preview_target;
 
 };
 
@@ -101,6 +113,8 @@ public:
     * @return true 全部初始化成功
     */
     bool Init();
+    bool StartConsoleTask(const PipelineConfig& task);
+    std::unique_ptr<GraspPipeline> TakeConsolePreview(const PipelineConfig& standby);
 
     /**
     * @brief 触发一次抓取 (抓最佳目标)
@@ -178,15 +192,42 @@ private:
         std::future<GraspResult> future;
     };
 
+    bool InitControl(std::chrono::steady_clock::time_point start, std::int64_t cpu_start);
     PipelineConfig config_;
 
     // 模块
     std::unique_ptr<StereoCamera> camera_;
+    std::unique_ptr<CameraView> camera_view_;
     std::unique_ptr<TargetDetector> detector_;
     std::unique_ptr<GraspPlanner> planner_;
+    std::optional<int> last_pitch_ticks_;
+    bool CapturePlanningFrames(cv::Mat& color, cv::Mat& depth);
+    void ResetPitchTracking();
     std::unique_ptr<GraspGeometryPlanner> geometry_planner_;
     std::unique_ptr<GraspExecutor> executor_;
     std::unique_ptr<MobileBaseController> mobile_base_;
+    std::unique_ptr<PickupScanGuard> pickup_scan_guard_;
+    std::atomic<bool> pickup_motion_cancelled_{false};
+    std::vector<int> pickup_visited_views_;
+    std::optional<int> pickup_pitch_target_;
+    std::optional<std::chrono::steady_clock::time_point> pickup_drive_prompt_at_;
+    std::optional<float> pickup_drive_limit_m_;
+    PickupTurnHistory pickup_turn_history_;
+    bool pickup_alignment_blocked_ = false;
+    bool pickup_drive_confirmed_ = false;
+    std::optional<std::array<float, 3>> pickup_depth_candidate_;
+    std::optional<std::array<float, 3>> pickup_forward_candidate_;
+    bool pickup_recheck_pending_ = false;
+    std::string pickup_action_error_;
+    float pickup_route_min_m_ = 0.0f;
+    float pickup_braking_travel_m_ = 0.0f;
+    int pickup_invalid_frames_ = 0;
+    std::optional<int> pickup_grasp_pitch_ticks_;
+    bool pickup_near_recheck_done_ = false;
+    bool pickup_failed_to_see_near_ = false;
+    bool pickup_saw_target_without_depth_ = false;
+    std::optional<int> pickup_clipped_pitch_;
+    bool stop_without_arm_recovery_ = false;
 
     // 状态
     std::atomic<PipelineState> state_{PipelineState::IDLE};
@@ -330,11 +371,32 @@ private:
     bool RetryTransientTopPlanning(const std::string& reason);
     void SaveGraspDebug(float grasp_px, float grasp_py, uint16_t depth_mm,
                         const float cam_point[3], const float base_point[3]);
+    enum class SectionPlanResult { Ready, NoSection, Clipped, OutOfReach };
+    bool ReframeClippedSection(SectionPlanResult result);
+    SectionPlanResult SelectSectionTopGrasp(const GraspGeometryResult& geometry, const SupportPlane& support,
+                                GraspCandidate& candidate, float& grasp_px, float& grasp_py,
+                                uint16_t& depth_mm, float cam_point[3], float base_point[3],
+                                std::string& error);
+    CameraViewOverlay section_view_;
+    void PublishCameraPreview();
+    void RunCameraOnly(const std::function<bool()>& shutdown_requested, const char* stage);
     void SaveTaskResultDebug(PipelineState terminal_state,
                             const std::string& message);
     void HandleIdle();
     void HandleObserving();
     void HandleDetecting();
+    bool InMobilePickupPositioning() const;
+    void ResetMobilePickup();
+    enum class PickupViewIssue { Missing, Depth, Clipped };
+    bool SearchNextPickupView(PickupViewIssue issue = PickupViewIssue::Missing);
+    bool PositionForPickup();
+    bool RetryPickupPlanning(bool may_approach = false);
+    void StartPickupApproach(const std::array<float, 3>& point);
+    bool ObserveAfterPickupRecheck(GraspStrategy strategy);
+    bool CanStartDirectTopGrasp(GraspStrategy strategy);
+    void HandlePickupPositioning();
+    bool ConfirmSupervisedPickupDrive();
+    void FinishPickupPositioningWithError(const std::string& message);
     void HandlePlanning();
     void HandleBaseAligning();
     bool ValidateMobileBaseVisualProgress(

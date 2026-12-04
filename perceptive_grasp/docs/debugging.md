@@ -183,8 +183,7 @@ python3 scripts/check_runtime_env.py \
 
 ### 5.1 连接、使能与报错含义
 
-管线启动时连接设备，随后**默认给机械臂和夹爪上扭矩**，所以直接运行不需要先手动使能。用
-`--no-enable` 或 `--plan-only` 可关闭，此时只连接、只读状态。
+管线启动时连接设备，随后**默认给机械臂和夹爪上扭矩**。`--no-enable` 只跳过启动使能，已经使能的设备仍可执行动作。只检查感知和路径时用 `--plan-only`，它也会禁用底盘运动。
 
 ```bash
 manipulation inspect       # 只读；看 enabled / fault / latched
@@ -197,8 +196,8 @@ manipulation inspect       # 只读；看 enabled / fault / latched
 
 | 报错 | 含义 | 下一步 |
 | --- | --- | --- |
-| `arm is not enabled; run ...` | 本次没有使能（用了 `--no-enable`，或使能被驱动拒绝） | 去掉 `--no-enable` 重跑；或先 `manipulation enable <plan>` |
-| `grasp device latched ... rerun the command` | 本进程内已因更早的错误锁存，后续调用全被拒 | 看**第一条**失败的 detail；重跑命令即干净重连，无需重启或重插 |
+| `arm is not enabled; run ...` | 设备未反馈已使能 | 使用 `manipulation inspect` 检查状态；需要运动时按现场规程确认并使能设备 |
+| `grasp device latched ... rerun the command` | 设备因更早的错误锁定，拒绝后续动作 | 查看首条失败详情，确认设备停稳和夹爪持物状态，排除故障后重新连接。不要直接重放动作 |
 | `cannot open <port>: serial port does not exist` | 配置的串口不存在 | `ls -l /dev/serial/by-id/`，把完整路径写进 `device.yaml` |
 
 `manipulation enable <plan>` 和 `manipulation hand-enable <plan>` 分别给机械臂和夹爪上扭矩。
@@ -208,7 +207,7 @@ manipulation inspect       # 只读；看 enabled / fault / latched
 同机接多个 USB 串口时，`/dev/ttyACM0` 和 `ttyACM1` 谁是谁由枚举顺序决定，**每次插拔都可能
 互换**。配置写死 `ttyACM0` 的话，某天就会指向别的设备：
 
-```
+```text
 [Feetech] Read paras failed! ID: 1, Addr: 0
 read SO101 motor 1 failed: no reply on /dev/ttyACM0 — ...
 ```
@@ -273,7 +272,15 @@ PY
 3. 完整日志中出现 `drv_uart_esp32` 初始化成功和底盘反馈信息。
 4. 串口没有被其他进程占用，当前用户具有读写权限。
 
-如果命令已经下发但轮速反馈接近 `0.000 rev/s`，底盘可能没有跨过低速启动区。当前发布配置使用 `angular_speed: 1.2`；降低该值可能导致底盘只有方向反馈而没有实际转动。
+原地转向时，在任务日志中查看 `TURN_WHEELS`。左右轮速度以 m/s 表示，正值为前进，负值为后退。左转时左轮应为负、右轮应为正，右转时相反。
+
+| 日志字段 | 含义 |
+| --- | --- |
+| `left_target_mps`、`right_target_mps` | 左右轮目标速度，包含左轮补偿 |
+| `left_peak_mps`、`right_peak_mps` | 从起转到停车期间，各轮绝对值最大的采样速度，保留方向 |
+| `yaw_rad`、`forward_m` | 根据轮速估算的转角和前向位移 |
+
+若只有一侧轮速接近零，检查该侧车轮是否受阻、电机接线和供电。若两轮均有反馈，结合停车后的画面和 `PICKUP_ALIGNMENT` 判断车身是否实际转向。轮胎打滑时，里程计可能高估转角。
 
 ### 6.2 底盘越过目标或持续移动
 

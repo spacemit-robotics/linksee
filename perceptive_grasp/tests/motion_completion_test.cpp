@@ -119,6 +119,21 @@ int main() {
         return 1;
     }
 
+    constexpr float kSo101EncoderTickRad = static_cast<float>(6.283185307179586 / 4095.0);
+    MotionCompletionEvidence retreat = reached;
+    retreat.target_error_rad = 0.0801808f;
+    if (ClassifyMotionCompletion(retreat, 0.06f + kSo101EncoderTickRad, 0.01f, 10) !=
+        MotionCompletionState::REACHED) {
+        std::cerr << "the settled SO101 retreat should allow sub-tick boundary noise\n";
+        return 1;
+    }
+    retreat.target_error_rad = 0.083f;
+    if (ClassifyMotionCompletion(retreat, 0.06f + kSo101EncoderTickRad, 0.01f, 10) !=
+        MotionCompletionState::SETTLED_OUTSIDE_TOLERANCE) {
+        std::cerr << "the SO101 retreat tick allowance must remain bounded\n";
+        return 1;
+    }
+
     if (RecommendedMotionTimeoutExtensionMs(
             MotionCompletionState::STILL_MOVING, 0, 5000) != 2500 ||
         RecommendedMotionTimeoutExtensionMs(

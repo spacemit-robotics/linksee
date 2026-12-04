@@ -174,6 +174,15 @@ public:
 
     std::int64_t LastFrameId() const override { return last_frame_id_; }
 
+    bool GetIntrinsics(float* fx, float* fy, float* cx, float* cy) const override {
+        if (output_intrinsics_.width <= 0) return false;
+        *fx = output_intrinsics_.fx;
+        *fy = output_intrinsics_.fy;
+        *cx = output_intrinsics_.cx;
+        *cy = output_intrinsics_.cy;
+        return true;
+    }
+
     bool Deproject(int pixel_x, int pixel_y, std::uint16_t depth_mm,
                 float point_3d[3]) const override {
         if (!initialized_ || depth_mm == 0 ||

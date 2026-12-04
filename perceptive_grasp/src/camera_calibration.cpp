@@ -37,6 +37,11 @@ void LoadCameraCalibration(
         throw std::invalid_argument("planner_config must not be null");
     }
 
+    const auto camera = root["camera"];
+    if (camera && camera["pitch_calibration"]) {
+        throw std::runtime_error(
+            "pitch calibration requires per-frame feedback from perceptive_grasp");
+    }
     const std::string backend = NormalizeCameraType(camera_type);
     const YAML::Node calibration = root["calibration"];
     const YAML::Node backend_calibration =

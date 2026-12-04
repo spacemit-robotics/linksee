@@ -21,6 +21,7 @@ namespace perceptive_grasp {
 
 /** Configuration for the RealSense stereo camera backend. */
 struct RealSenseCameraConfig {
+    std::string serial;
     int width = 640;
     int height = 480;
     int fps = 30;
@@ -29,6 +30,7 @@ struct RealSenseCameraConfig {
     bool spatial_filter = true;
     bool temporal_filter = false;
     bool hole_filling = true;
+    bool require_fresh_depth = false;
 };
 
 /** Configuration for the spacemit_las2 stereo camera backend. */
@@ -84,6 +86,9 @@ public:
 
     /** Acquire registered color and depth frames. */
     virtual bool GetFrames(cv::Mat& color_frame, cv::Mat& depth_frame) = 0;
+
+    /** Read a queued frame for preview without waiting on the camera. */
+    virtual bool TryGetPreviewFrames(cv::Mat&, cv::Mat&) { return false; }
 
     /** Return the backend frame identifier from the last successful capture. */
     virtual std::int64_t LastFrameId() const = 0;

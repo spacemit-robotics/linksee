@@ -5,9 +5,9 @@
 
 """Eye-to-hand collection through manipulation, with legacy offline dataset support.
 
-The collection entry never moves the arm or changes torque. Move the arm through an
+The collection entry only reads the arm. Move the arm through an
 approved external workflow, stop its controller, then acknowledge each read-only sample.
-The camera and rigidly mounted board must stay fixed relative to their assigned frames.
+The optional pitch midpoint positions the camera before sampling.
 """
 
 import argparse
@@ -1327,6 +1327,15 @@ def save_result(dataset_dir, results, best, eval_details, count,
 # ============================================================
 # 主流程
 # ============================================================
+def parse_camera_pitch_target(value):
+    if value == "manual":
+        return value
+    try:
+        return int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("云台位置应为整数 ticks 或 manual") from error
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="手眼标定 (Eye-to-Hand): 相机固定, ChArUco/ArUco 贴在夹爪上",
@@ -1373,6 +1382,14 @@ def main():
                     help="补充需绑定的校准文件，可重复；路径相对抓取配置")
     ap.add_argument("--confirm-joint-reference", action="store_true",
                     help="仅当驱动未报告关节零点状态时，声明已确认本次安装的关节参考系")
+    pitch = ap.add_mutually_exclusive_group()
+    pitch.add_argument("--camera-pitch", nargs=3, metavar=("PORT", "ID", "BAUD"),
+                       help="只读采集相机俯仰位置，每个标定会话保持同一位置")
+    pitch.add_argument("--camera-pitch-center", type=Path, metavar="PROFILE",
+                       help="采集前按示教配置定位云台，默认使用安全行程中点")
+    ap.add_argument("--camera-pitch-target", type=parse_camera_pitch_target,
+                    metavar="TICKS|manual",
+                    help="配合 --camera-pitch-center 指定目标 ticks 或手动摆角度")
     ap.add_argument("--output", type=str, default=None,
                     help="结果路径，默认数据集目录中的 result.json")
     ap.add_argument("--save-images", type=str, default=None,
@@ -1409,7 +1426,13 @@ def main():
                     help=argparse.SUPPRESS)
     args = ap.parse_args()
 
+    if args.camera_pitch_target is not None and not args.camera_pitch_center:
+        ap.error("--camera-pitch-target 需要 --camera-pitch-center")
     if args.solve_only:
+        if args.camera_pitch:
+            ap.error("--camera-pitch only applies to live collection")
+        if args.camera_pitch_center:
+            ap.error("--camera-pitch-center only applies to live collection")
         if not args.dataset_dir:
             sys.exit("错误: --solve-only 需要指定 --dataset-dir")
         dataset_dir = Path(args.dataset_dir)
@@ -1471,5 +1494,5 @@ if __name__ == "__main__":
         main()
     except (ValueError, RuntimeError, OSError) as error:
         sys.exit(f"标定失败：{error}")
-    except KeyboardInterrupt:
+    except (EOFError, KeyboardInterrupt):
         sys.exit("标定已取消；未完成的数据集不用于发布外参。")

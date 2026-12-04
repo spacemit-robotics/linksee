@@ -316,24 +316,22 @@ class GripperSafetySourceTest(unittest.TestCase):
         self.assertIn("validated_top_joint_path_", validate)
         self.assertIn("if (config_.legacy_top_ik)", plan)
         self.assertIn("SolveTopIKWithWristYaw(", plan)
-        self.assertIn("BuildCollisionSafeJointPath(", plan)
+        self.assertIn("BuildTopEntryPath(", plan)
         self.assertIn("ValidateJointPathSafety(", plan)
         self.assertIn("const int arm_joint_count", solve)
         self.assertIn("j < arm_joint_count", solve)
         self.assertIn("ExecuteContinuousJointPath(", execute)
         self.assertIn("validated_top_path_index_", execute)
+        self.assertIn("allow_contact_retreat && config_.manip_driver == \"so101\"", execute)
+        self.assertIn("kSo101EncoderTickRad", execute)
+        self.assertIn("measured contact retreat lacks normal clearance", execute)
+        verify = execute.index("if (!VerifyPoseReached(action, target_pose, &pose_detail))")
+        self.assertLess(execute.index("return move_result;"), verify)
         self.assertIn(
-            "accepted from measured pose despite joint",
-            execute,
+            "if (allow_contact_retreat && !ConfirmRetreatRecoveryHold())",
+            execute[verify:],
         )
-        self.assertIn(
-            "settling timeout",
-            execute,
-        )
-        self.assertIn(
-            "move_result == GraspResult::TIMEOUT",
-            execute,
-        )
+        self.assertIn("if (allow_contact_retreat) {\n        settled_miss_recovery =", execute)
         self.assertIn("VerifyPoseReached(action, target_pose)", execute)
 
         legacy_plan = _function_body(
@@ -582,7 +580,7 @@ class GripperSafetySourceTest(unittest.TestCase):
         top_path = _function_body(
             self.executor, "GraspResult GraspExecutor::PlanTopJointPath(")
         self.assertIn("const auto candidate_validator", top_path)
-        self.assertIn("BuildCollisionSafeJointPath(", top_path)
+        self.assertIn("BuildTopEntryPath(", top_path)
         self.assertIn("ValidateJointPathSafety(", top_path)
         self.assertIn("PosesMatch(poses[index]", top_path)
         self.assertIn(
@@ -1084,6 +1082,24 @@ class GripperSafetySourceTest(unittest.TestCase):
         self.assertNotIn("bounded_current_joints != start_joints", build)
         self.assertNotIn(
             "return MoveToJoints(target_joints)", move[:path_index])
+        self.assertLess(move.index("ValidateJointPathSafety("), command_index)
+        self.assertIn("segment + last_motion_wait_detail_", move)
+        self.assertIn("WaitMotionDone(-1, 0.060f, {}, {}, true)", move)
+
+    def test_direct_top_preparation_checks_measured_route_and_opt_in_detour(self):
+        prepare = _function_body(self.executor, "bool GraspExecutor::PrepareDirectTopGrasp")
+        self.assertLess(prepare.index("GetCurrentJoints(current_joints)"),
+                        prepare.index("BuildTopEntryPath("))
+        self.assertLess(prepare.index("BuildTopEntryPath("), prepare.index("CaptureEmptyClosedPosition()"))
+        entry = _function_body(self.executor, "GraspResult GraspExecutor::BuildTopEntryPath")
+        self.assertIn("if (!config_.fast_cycle) return BuildCollisionSafeJointPath(", entry)
+        self.assertIn("ValidateJointPathSafety(start, config_.observe_joints,", entry)
+        self.assertIn("ValidateJointPathSafety(config_.observe_joints, target,", entry)
+        move = _function_body(self.executor, "GraspResult GraspExecutor::MoveToPreGrasp")
+        lift = move.index("MoveToJointsCoordinated(path.front())")
+        measured = move.index("GetCurrentJoints(measured)", lift)
+        checked = move.index("ValidateJointPathSafety(measured,", measured)
+        self.assertLess(checked, move.index("MoveToJoints(path.back())"))
 
     def test_joint_commands_only_tolerate_motion_back_into_limits(self):
         move = _function_body(
@@ -1093,8 +1109,8 @@ class GripperSafetySourceTest(unittest.TestCase):
         correction = _function_body(
             self.executor, "bool JointCommandMovesTowardLimits")
         self.assertIn("JointCommandMovesTowardLimits(", move)
-        self.assertIn(
-            "kMeasuredJointLimitToleranceRad = 0.05f", move)
+        self.assertIn("kMeasuredJointLimitToleranceRad", move)
+        self.assertIn("kMeasuredJointLimitToleranceRad = 0.05f", self.executor)
         self.assertIn('"move_to_joints"', move)
         self.assertIn("target >= measured", correction)
         self.assertIn("target <= measured", correction)
@@ -1106,6 +1122,19 @@ class GripperSafetySourceTest(unittest.TestCase):
             "measured <= limit.max_rad + measured_tolerance_rad",
             correction,
         )
+
+    def test_continuous_motion_recovers_to_a_legal_start_before_streaming(self):
+        prepare = _function_body(
+            self.executor, "GraspResult GraspExecutor::PrepareContinuousJointStart")
+        self.assertIn("JointsWithinLimits(measured", prepare)
+        self.assertIn("kMeasuredJointLimitToleranceRad", prepare)
+        self.assertLess(prepare.index("ClampJointsToLimits(bounded"),
+                        prepare.index("ValidateJointPathSafety(measured, bounded"))
+        execute = _function_body(
+            self.executor, "GraspResult GraspExecutor::ExecuteContinuousJointPath")
+        correction = execute.index("MoveToJoints(segment_start)")
+        self.assertLess(execute.index("ValidateJointPathSafety("), correction)
+        self.assertLess(correction, execute.index("MoveToJoints(command)"))
 
     def test_small_base_correction_does_not_expand_to_collision_path(self):
         self.assertIn("kMinimumBaseSweepRad", self.executor)
@@ -1232,6 +1261,15 @@ class GripperSafetySourceTest(unittest.TestCase):
         )
         self.assertIn("already at place pose", move_to_place)
 
+    def test_latched_place_failure_preserves_error_and_skips_recovery(self):
+        placing = _function_body(self.pipeline, "void GraspPipeline::HandlePlacing")
+        failed = placing[placing.index('ResultMessage("Place failed"'):]
+        latch = failed.index("executor_->DeviceCommandsLatched()")
+        terminal = failed.index("SetState(PipelineState::ERROR, reason)")
+        self.assertIn("stop_without_arm_recovery_ = true", failed[latch:terminal])
+        self.assertIn("shutdown_requested_.store(true)", failed[latch:terminal])
+        self.assertNotIn("ReleaseObject()", failed)
+
     def test_safe_debug_place_cycle_always_returns_home(self):
         self.assertIn('arg == "--place-cycle"', self.debug_execute_safe)
         place_cycle = self.debug_execute_safe[
@@ -1263,21 +1301,19 @@ class GripperSafetySourceTest(unittest.TestCase):
         self.assertIn('arg == "--recover-held-object"',
                       self.debug_execute_safe)
         recovery = _function_body(self.debug_execute_safe, "int main")
-        recovery = recovery[recovery.index(
-            "if (app.recover_held_object) {"):]
+        start = recovery.index("if (app.recover_held_object) {",
+                               recovery.index("GraspExecutor executor(exec_cfg)"))
+        recovery = recovery[start:recovery.index("if (app.place_cycle) {", start)]
         place_index = recovery.index("executor.MoveToPlace()")
         release_index = recovery.index("executor.ReleaseObject()")
         close_index = recovery.index("executor.CloseGripper()")
         home_index = recovery.index("executor.MoveToHome()")
-        observe_index = recovery.index("executor.MoveToObserve()")
         self.assertLess(place_index, release_index)
         self.assertLess(release_index, close_index)
         self.assertLess(close_index, home_index)
-        self.assertLess(place_index, observe_index)
-        second_place_index = recovery.index(
-            "executor.MoveToPlace()", place_index + 1)
-        self.assertLess(observe_index, second_place_index)
-        self.assertLess(second_place_index, release_index)
+        self.assertNotIn("executor.MoveToObserve()", recovery)
+        self.assertEqual(recovery.count("executor.MoveToPlace()"), 1)
+        self.assertIn("Gripper kept holding", recovery[place_index:release_index])
         self.assertLess(
             recovery.index("executor.SetSupportPlane(active_support_plane)"),
             place_index,
@@ -1297,7 +1333,7 @@ class GripperSafetySourceTest(unittest.TestCase):
             move,
         )
         self.assertIn(
-            "stable_counter == kStableCount",
+            "stable_counter == required_stable_samples",
             wait,
         )
         self.assertIn(
@@ -1308,6 +1344,23 @@ class GripperSafetySourceTest(unittest.TestCase):
             "motion_state=REACHED_BY_CARTESIAN_POSE",
             wait,
         )
+
+    def test_loaded_top_retreat_recovery_requires_verified_hold_and_clearance(self):
+        hold = _function_body(
+            self.executor, "bool GraspExecutor::ConfirmRetreatRecoveryHold",
+        )
+        wait = _function_body(
+            self.executor, "GraspResult GraspExecutor::WaitMotionDone",
+        )
+        self.assertLess(hold.index("device_->Hold()"),
+                        hold.index("GetCurrentJoints(actual_joints)"))
+        self.assertIn("!arm_feedback_moving_", hold)
+        self.assertIn("config_.support_surface_clearance_m).safe", hold)
+        recovery = wait[wait.index("stable_counter >= kSettledMissSamples"):]
+        self.assertIn("stop_on_settled_miss || settled_miss_recovery", recovery)
+        self.assertIn("MotionCompletionState::SETTLED_OUTSIDE_TOLERANCE", recovery)
+        self.assertIn("device_->Fail()", recovery)
+        self.assertIn("return GraspResult::MOVE_FAILED;", recovery)
 
 
 if __name__ == "__main__":

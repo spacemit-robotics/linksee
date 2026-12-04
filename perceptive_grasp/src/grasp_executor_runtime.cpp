@@ -10,6 +10,7 @@
 #include "executor_device.h"
 #include "executor_kinematics.h"
 #include "manipulation/arm.h"
+#include "manipulation/device.h"
 
 #include <algorithm>
 #include <chrono>
@@ -22,6 +23,45 @@
 #include <vector>
 
 namespace perceptive_grasp {
+
+bool GraspExecutor::DeviceCommandsLatched() const {
+    return device_ && device_->Failed();
+}
+
+std::string GraspExecutor::PickupDriveBlocker() {
+    if (!device_) return "arm device is not connected";
+    try {
+        return device_->PickupDriveBlocker();
+    } catch (const std::exception& error) {
+        return error.what();
+    }
+}
+
+bool GraspExecutor::PrepareDirectTopGrasp() {
+    if (config_.manip_driver != "so101" || validated_top_pre_grasp_joints_.empty()) {
+        return false;
+    }
+    try {
+        if (!PickupDriveBlocker().empty()) return false;
+        std::vector<float> current_joints;
+        if (!GetCurrentJoints(current_joints) || arm_feedback_moving_) return false;
+        std::string detail;
+        std::vector<std::vector<float>> path;
+        if (BuildTopEntryPath(current_joints, validated_top_pre_grasp_joints_, path, &detail) !=
+                GraspResult::SUCCESS || (!config_.fast_cycle && path.size() != 1)) {
+            std::cout << "[Timing] stage=TOP_GRASP_ROUTE mode=observe reason="
+                        << (detail.empty() ? "requires transit" : detail) << std::endl;
+            return false;
+        }
+        CaptureEmptyClosedPosition();
+        if (!gripper_baseline_.valid || !PickupDriveBlocker().empty()) return false;
+        const auto jaw = device_->ReadGripper();
+        return !jaw.moving && !jaw.command_active && jaw.holding == false;
+    } catch (const std::exception& error) {
+        RecordResult(GraspResult::MOVE_FAILED, "prepare_direct_top_grasp", error.what());
+        return false;
+    }
+}
 
 void GraspExecutor::EmergencyStop() {
     const bool stopped = device_ && device_->Stop();
@@ -76,16 +116,31 @@ GraspResult GraspExecutor::ExecuteContinuousJointPath(
     float final_tolerance_rad,
     int completion_timeout_ms,
     bool allow_contact_retreat,
-    std::function<bool()> settled_acceptance) {
+    std::function<bool()> settled_acceptance,
+    std::function<bool()> settled_miss_recovery) {
     if (joint_path.empty()) return GraspResult::SUCCESS;
+    if (config_.fast_cycle && (!(first_speed > 0.0f && first_speed <= 1.0f) ||
+                                !(remaining_speed > 0.0f && remaining_speed <= 1.0f))) {
+        RecordResult(GraspResult::OUT_OF_RANGE, "execute_continuous_joint_path",
+                    "speed scale must be in (0, 1]");
+        return GraspResult::OUT_OF_RANGE;
+    }
 
-    std::vector<float> segment_start;
-    if (!GetCurrentJoints(segment_start)) {
+    std::vector<float> measured_start;
+    if (!GetCurrentJoints(measured_start)) {
         return GraspResult::MOVE_FAILED;
     }
     active_motion_timeout_ms_ = EstimateJointMotionTimeoutMs(
-        segment_start, joint_path.back(),
+        measured_start, joint_path.back(),
         std::min(first_speed, remaining_speed), 3000, 30000);
+    std::vector<float> segment_start;
+    std::string start_detail;
+    const GraspResult start_result = PrepareContinuousJointStart(
+        measured_start, segment_start, start_detail, allow_contact_retreat);
+    if (start_result != GraspResult::SUCCESS) {
+        RecordResult(start_result, "execute_continuous_joint_path", start_detail);
+        return start_result;
+    }
     std::vector<float> validation_start = segment_start;
     for (size_t index = 0; index < joint_path.size(); ++index) {
         std::string detail;
@@ -106,6 +161,17 @@ GraspResult GraspExecutor::ExecuteContinuousJointPath(
     const float original_speed = config_.move_speed;
     constexpr int kStreamIntervalMs = 50;
     constexpr float kStreamVelocityScale = 0.8f;
+    if (segment_start != measured_start) {
+        // Send the validated boundary as the first target. Interpolating from
+        // the raw feedback could emit another out-of-limit target.
+        config_.move_speed = first_speed;
+        const GraspResult recovery = MoveToJoints(segment_start);
+        if (recovery != GraspResult::SUCCESS) {
+            config_.move_speed = original_speed;
+            return recovery;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(kStreamIntervalMs));
+    }
     for (size_t index = 0; index < joint_path.size(); ++index) {
         const std::vector<float>& segment_target = joint_path[index];
         if (segment_target.size() != segment_start.size()) {
@@ -133,11 +199,14 @@ GraspResult GraspExecutor::ExecuteContinuousJointPath(
             const float ratio =
                 static_cast<float>(step) /
                 static_cast<float>(step_count);
-            std::vector<float> command = segment_start;
-            for (size_t joint = 0; joint < command.size(); ++joint) {
-                command[joint] += ratio *
-                    (segment_target[joint] - segment_start[joint]);
+            std::vector<float> command = segment_target;
+            if (step < step_count) {
+                for (size_t joint = 0; joint < command.size(); ++joint) {
+                    command[joint] = segment_start[joint] + ratio *
+                        (segment_target[joint] - segment_start[joint]);
+                }
             }
+            const auto sent_at = std::chrono::steady_clock::now();
             const GraspResult result = MoveToJoints(command);
             if (result != GraspResult::SUCCESS) {
                 config_.move_speed = original_speed;
@@ -146,15 +215,24 @@ GraspResult GraspExecutor::ExecuteContinuousJointPath(
             const bool final_command =
                 index + 1 == joint_path.size() && step == step_count;
             if (!final_command) {
-                std::this_thread::sleep_for(
-                    std::chrono::milliseconds(kStreamIntervalMs));
+                if (config_.fast_cycle && config_.manip_driver == "so101") {
+                    // Include serial I/O in the period. Anchor every step separately
+                    // so a late write never produces a burst of catch-up commands.
+                    const float seconds = maximum_delta /
+                        (step_count * segment_speed * kStreamVelocityScale);
+                    const auto period = std::chrono::duration<double>(std::max(0.025f, seconds));
+                    std::this_thread::sleep_until(sent_at + period);
+                } else {
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds(kStreamIntervalMs));
+                }
             }
         }
         segment_start = segment_target;
     }
     const GraspResult wait_result = WaitMotionDone(
         completion_timeout_ms, final_tolerance_rad,
-        std::move(settled_acceptance));
+        std::move(settled_acceptance), std::move(settled_miss_recovery));
     config_.move_speed = original_speed;
     return wait_result;
 }
@@ -162,7 +240,9 @@ GraspResult GraspExecutor::ExecuteContinuousJointPath(
 GraspResult GraspExecutor::WaitMotionDone(
     int timeout_ms,
     float target_tolerance_rad,
-    std::function<bool()> settled_acceptance) {
+    std::function<bool()> settled_acceptance,
+    std::function<bool()> settled_miss_recovery,
+    bool stop_on_settled_miss) {
     last_motion_wait_detail_.clear();
     if (!device_) {
         last_motion_wait_detail_ =
@@ -178,7 +258,8 @@ GraspResult GraspExecutor::WaitMotionDone(
     }
 
     constexpr float kStableThreshold = 0.01f;
-    constexpr int kStableCount = 10;
+    const int required_stable_samples = config_.timing.arm_settle_samples;
+    constexpr int kSettledMissSamples = 20;
     constexpr int kPollIntervalMs = 50;
     const float effective_target_tolerance_rad =
         EffectiveMotionTargetToleranceRad(target_tolerance_rad);
@@ -207,7 +288,7 @@ GraspResult GraspExecutor::WaitMotionDone(
     int effective_timeout_ms = timeout_ms;
     int timeout_extension_count = 0;
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    std::this_thread::sleep_for(std::chrono::milliseconds(config_.timing.arm_initial_wait_ms));
 
     while (true) {
         const auto elapsed =
@@ -227,7 +308,7 @@ GraspResult GraspExecutor::WaitMotionDone(
             const MotionCompletionState state =
                 ClassifyMotionCompletion(
                     evidence, target_tolerance_rad,
-                    kStableThreshold, kStableCount);
+                    kStableThreshold, required_stable_samples);
             const int extension_ms =
                 RecommendedMotionTimeoutExtensionMs(
                     state, timeout_extension_count, timeout_ms);
@@ -330,7 +411,8 @@ GraspResult GraspExecutor::WaitMotionDone(
 
         if (maximum_delta < kStableThreshold && !arm_feedback_moving_) {
             stable_counter++;
-            if (stable_counter == kStableCount &&
+            if ((stable_counter == required_stable_samples ||
+                (stop_on_settled_miss && stable_counter == kSettledMissSamples)) &&
                 has_joint_target &&
                 maximum_target_error >
                     effective_target_tolerance_rad &&
@@ -348,7 +430,7 @@ GraspResult GraspExecutor::WaitMotionDone(
                     "motion_state=REACHED_BY_CARTESIAN_POSE";
                 return GraspResult::SUCCESS;
             }
-            if (stable_counter >= kStableCount &&
+            if (stable_counter >= required_stable_samples &&
                 (!has_joint_target ||
                 maximum_target_error <=
                     effective_target_tolerance_rad)) {
@@ -376,6 +458,23 @@ GraspResult GraspExecutor::WaitMotionDone(
                 last_motion_wait_detail_ = "motion_state=REACHED";
                 return GraspResult::SUCCESS;
             }
+            if (stable_counter >= kSettledMissSamples && has_joint_target &&
+                (stop_on_settled_miss || settled_miss_recovery)) {
+                evidence.stable_samples = stable_counter;
+                evidence.target_error_rad = maximum_target_error;
+                last_motion_wait_detail_ = DescribeMotionCompletion(
+                    MotionCompletionState::SETTLED_OUTSIDE_TOLERANCE,
+                    evidence, target_tolerance_rad, effective_timeout_ms);
+                if (settled_miss_recovery && settled_miss_recovery()) {
+                    last_motion_wait_detail_ += ". Verified hold with clearance for placement recovery";
+                } else {
+                    device_->Fail();
+                    if (settled_miss_recovery) {
+                        last_motion_wait_detail_ += ". Placement recovery is unsafe from the measured pose";
+                    }
+                }
+                return GraspResult::MOVE_FAILED;
+            }
         } else {
             stable_counter = 0;
         }
@@ -385,9 +484,10 @@ GraspResult GraspExecutor::WaitMotionDone(
 }
 
 bool GraspExecutor::VerifyPoseReached(
-    const char* action, const Pose3D& target_pose) {
+    const char* action, const Pose3D& target_pose, std::string* detail) {
     Pose3D actual_pose{};
     if (!GetCurrentPose(actual_pose)) {
+        if (detail) *detail = "cannot read measured Cartesian pose";
         std::cerr << "[GraspExecutor] " << action
                 << " pose verification failed: cannot read FK pose"
                 << std::endl;
@@ -411,6 +511,12 @@ bool GraspExecutor::VerifyPoseReached(
             << std::endl;
 
     if (position_error > config_.pose_position_tolerance) {
+        if (detail) {
+            *detail = "Cartesian target not reached: position_error_m=" + std::to_string(position_error) +
+                " tolerance_m=" + std::to_string(config_.pose_position_tolerance) +
+                " measured_z_m=" + std::to_string(actual_pose.z) +
+                " target_z_m=" + std::to_string(target_pose.z);
+        }
         std::cerr << "[GraspExecutor] " << action
                 << " target not reached" << std::endl;
         return false;

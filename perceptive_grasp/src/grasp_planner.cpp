@@ -58,6 +58,12 @@ void GraspPlanner::ComputeTransformMatrix() {
     T_base_camera_[15] = 1.0f;
 }
 
+void GraspPlanner::UpdateCameraTransform(const cv::Matx44d& transform) {
+    for (int i = 0; i < 16; ++i) {
+        T_base_camera_[i] = static_cast<float>(transform.val[i]);
+    }
+}
+
 void GraspPlanner::CameraToBase(const float cam_point[3],
                                 float base_point[3]) const {
     // P_base = T_base_camera * P_camera
@@ -70,6 +76,15 @@ void GraspPlanner::CameraToBase(const float cam_point[3],
     base_point[2] = T_base_camera_[8] * cam_point[0] +
                     T_base_camera_[9] * cam_point[1] +
                     T_base_camera_[10] * cam_point[2] + T_base_camera_[11];
+}
+
+cv::Point3f GraspPlanner::BaseToCamera(const cv::Point3f& point) const {
+    const float x = point.x - T_base_camera_[3];
+    const float y = point.y - T_base_camera_[7];
+    const float z = point.z - T_base_camera_[11];
+    return {T_base_camera_[0] * x + T_base_camera_[4] * y + T_base_camera_[8] * z,
+            T_base_camera_[1] * x + T_base_camera_[5] * y + T_base_camera_[9] * z,
+            T_base_camera_[2] * x + T_base_camera_[6] * y + T_base_camera_[10] * z};
 }
 
 bool GraspPlanner::PlanTopGrasp(const float base_point[3], Pose3D& grasp_pose,

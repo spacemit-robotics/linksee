@@ -7,12 +7,63 @@
  */
 
 #include <cassert>
+#include <stdexcept>
 
 #include <opencv2/core.hpp>
 
 #include "grasp_depth.h"
 
+namespace {
+
+void TestDepthRecoveryInsideTargetMask() {
+    using perceptive_grasp::GraspDepthSample;
+    using perceptive_grasp::SampleSupportedMaskDepth;
+    cv::Mat depth = cv::Mat::zeros(44, 68, CV_16UC1);
+    cv::Mat mask = cv::Mat::zeros(depth.size(), CV_8UC1);
+    mask(cv::Rect(6, 12, 56, 20)).setTo(255);
+    const cv::Point target_center(32, 21);
+    depth.at<uint16_t>(21, 32) = 602;
+    depth(cv::Rect(27, 3, 10, 5)).setTo(600);
+    depth(cv::Rect(44, 20, 2, 5)).setTo(350);
+    depth(cv::Rect(46, 20, 2, 5)).setTo(590);
+
+    GraspDepthSample sample;
+    if (!perceptive_grasp::SampleMaskedDepthNearPixel(depth, mask, target_center.x, target_center.y, 12, &sample) ||
+        sample.sample_count != 1 || SampleSupportedMaskDepth(depth, mask, target_center, &sample)) {
+        throw std::runtime_error("sparse, mixed-depth or off-mask pixels cannot recover pickup depth");
+    }
+
+    depth(cv::Rect(49, 18, 8, 8)).setTo(540);
+    if (!SampleSupportedMaskDepth(depth, mask, target_center, &sample) ||
+        sample.x < 49 || sample.x > 56 || sample.y < 18 || sample.y > 25 ||
+        sample.depth_mm != 540 || sample.sample_count < 12) {
+        throw std::runtime_error("center depth holes should recover from a measured patch on the target");
+    }
+}
+
+void TestLocalForegroundPatchRejectsFloorAndDistantDepth() {
+    using perceptive_grasp::GraspDepthSample;
+    using perceptive_grasp::SampleSupportedMaskDepth;
+    cv::Mat depth(44, 64, CV_16UC1, cv::Scalar(460));
+    cv::Mat mask(depth.size(), CV_8UC1, cv::Scalar(255));
+    depth(cv::Rect(24, 14, 6, 7)).setTo(410);
+    depth(cv::Rect(49, 14, 7, 7)).setTo(390);
+    const auto foreground = [](cv::Point, uint16_t mm) { return mm < 440; };
+    GraspDepthSample sample;
+    if (!SampleSupportedMaskDepth(depth, mask, {20, 17}, &sample, 10, foreground) ||
+        sample.x < 24 || sample.x > 29 || sample.depth_mm != 410) {
+        throw std::runtime_error("pick a supported foreground patch beside the floor reading");
+    }
+    if (SampleSupportedMaskDepth(depth, mask, {20, 17}, &sample, 3, foreground)) {
+        throw std::runtime_error("a patch outside the local section must not be borrowed");
+    }
+}
+
+}  // namespace
+
 int main() {
+    TestDepthRecoveryInsideTargetMask();
+    TestLocalForegroundPatchRejectsFloorAndDistantDepth();
     cv::Mat depth = cv::Mat::zeros(20, 20, CV_16UC1);
     cv::Mat mask = cv::Mat::zeros(20, 20, CV_8UC1);
     for (int y = 4; y <= 15; ++y) {

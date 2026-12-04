@@ -6,6 +6,8 @@
 
 """Run perceptive_grasp while hiding third-party debug output."""
 
+import argparse
+from contextlib import ExitStack
 import os
 import re
 import signal
@@ -44,7 +46,7 @@ def should_keep_line(line: str) -> bool:
         return True
     if text.startswith(("Usage:", "Options:", "Examples:", "  --", "  /")):
         return True
-    if text.startswith(("Error loading config:", "Failed to start ")):
+    if text.startswith(("Error:", "Error loading config:", "Failed to start ")):
         return True
     if text.startswith("========== PIPELINE SUMMARY") or text.startswith(
             "======================================"):
@@ -165,6 +167,8 @@ def _parse_command(argv: Sequence[str]) -> tuple[list[str], bool, bool]:
         print("       perceptive_grasp --serve-simulation [server options]")
         print("Default mode: structured Pipeline logs only")
         print("--debug: show complete SDK and module logs")
+        print("--live-view: show the camera and grasp plan in a browser")
+        print("--camera-preview: watch the camera without starting a grasp task")
         print("--voice-control: run local ASR/TTS and the grasp pipeline")
         print("--serve-simulation: start the MuJoCo simulation server")
         raise SystemExit(0)
@@ -178,6 +182,23 @@ def _parse_command(argv: Sequence[str]) -> tuple[list[str], bool, bool]:
     return [binary, *args], "--step" in args, debug_mode
 
 
+def _parse_camera_view(argv: Sequence[str]):
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--live-view", action="store_true")
+    parser.add_argument("--view-host")
+    parser.add_argument("--view-port", type=int)
+    options, remaining = parser.parse_known_args(argv)
+    if options.view_port is not None and not 1 <= options.view_port <= 65535:
+        parser.error("--view-port must be in [1, 65535]")
+    enabled = options.live_view or "--camera-preview" in remaining
+    if not enabled and (options.view_host is not None or options.view_port is not None):
+        parser.error("use --live-view or --camera-preview with the view address options")
+    if "--help" in remaining or "--wrapper-help" in remaining:
+        enabled = False
+    address = (options.view_host or "127.0.0.1", options.view_port or 8765)
+    return remaining, address if enabled else None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     simulation_command = _parse_simulation_server_command(args)
@@ -188,16 +209,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     if voice_command is not None:
         return _run_passthrough(voice_command)
 
+    args, view_address = _parse_camera_view(args)
     command, step_mode, debug_mode = _parse_command(args)
+    resources = ExitStack()
     try:
+        child_env = None
+        if view_address is not None:
+            from camera_view_server import serve_camera_view
+            directory, port = resources.enter_context(serve_camera_view(*view_address))
+            child_env = dict(os.environ, PERCEPTIVE_GRASP_VIEW_DIR=directory)
+            print(f"[Main] Camera view http://{view_address[0]}:{port}/", flush=True)
         process = subprocess.Popen(
             command,
             stdin=None,
             stdout=None if debug_mode else subprocess.PIPE,
             stderr=None if debug_mode else subprocess.STDOUT,
             bufsize=0,
+            env=child_env,
         )
-    except OSError as exc:
+    except (OSError, ImportError) as exc:
+        resources.close()
         print(f"Failed to start {command[0]}: {exc}", file=sys.stderr)
         return 127
 
@@ -236,6 +267,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     finally:
         for signum, handler in previous_handlers.items():
             signal.signal(signum, handler)
+        resources.close()
 
 
 if __name__ == "__main__":

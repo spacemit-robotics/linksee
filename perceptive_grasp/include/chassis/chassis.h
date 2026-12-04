@@ -122,6 +122,8 @@ int chassis_set_velocity(struct chassis_dev *dev, const chassis_velocity_t *vel)
  * @param out_pose 当前累计位置
  */
 int chassis_get_odom(struct chassis_dev *dev, chassis_velocity_t *out_vel, chassis_pose_t *out_pose);
+int chassis_get_fresh_odom(struct chassis_dev *dev, chassis_velocity_t *out_vel,
+        chassis_pose_t *out_pose, unsigned max_age_ms, uint64_t *feedback_ns);
 
 /**
  * @brief 周期性计算 (放入 100Hz 定时器)
@@ -130,7 +132,7 @@ int chassis_get_odom(struct chassis_dev *dev, chassis_velocity_t *out_vel, chass
 void chassis_tick(struct chassis_dev *dev, float dt_s);
 
 // 刹车与放松
-void chassis_brake(struct chassis_dev *dev);
+int chassis_brake(struct chassis_dev *dev);
 void chassis_relax(struct chassis_dev *dev);
 
 void chassis_free(struct chassis_dev *dev);

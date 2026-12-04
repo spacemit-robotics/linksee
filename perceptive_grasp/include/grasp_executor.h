@@ -96,6 +96,8 @@ struct CollisionAvoidanceConfig {
 };
 
 struct TimingConfig {
+    int arm_initial_wait_ms = 200;
+    int arm_settle_samples = 10;
     // 观察位到位后，等待相机曝光/画面稳定
     int observe_settle_ms = 500;
     // 观察前先闭合夹爪后的等待
@@ -136,6 +138,7 @@ struct ExecutorConfig {
     std::string tip_link = "gripper_frame_link";
 
     // 速度
+    bool fast_cycle = false;
     float move_speed = 1.0f;
     float line_speed = 0.5f;
     float pose_position_tolerance = 0.03f;
@@ -145,6 +148,7 @@ struct ExecutorConfig {
     float path_joint_step_rad = 0.040f;
     float side_waypoint_joint_tolerance_rad = 0.040f;
     float place_joint_tolerance_rad = 0.080f;
+    bool verify_place_wrist_by_pose = false;
     // True selects the SO101 fixed-jaw top-path solver. False selects the
     // fixed-yaw refinement used by simulation executors.
     bool legacy_top_ik = true;
@@ -275,6 +279,9 @@ public:
     }
 
 #ifdef MOCK_EXECUTOR
+    bool DeviceCommandsLatched() const { return false; }
+    std::string PickupDriveBlocker() { return "physical pickup drive unavailable"; }
+    bool PrepareDirectTopGrasp() { return false; }
     virtual bool Init() = 0;
     virtual GraspResult MoveToObserve() = 0;
     virtual GraspResult MoveToSideObserve() = 0;
@@ -315,6 +322,10 @@ public:
     virtual void Tick(float dt_s) = 0;
     virtual ExecutorDiagnostics GetDiagnostics() const = 0;
 #else
+    bool DeviceCommandsLatched() const;
+    bool ConfirmPlacePose(std::string& detail);
+    std::string PickupDriveBlocker();
+    bool PrepareDirectTopGrasp();
     virtual bool Init();
     virtual GraspResult MoveToObserve();
     virtual GraspResult MoveToSideObserve();
@@ -416,6 +427,9 @@ private:
     GraspResult MoveToJointsCollisionSafe(
         const std::vector<float>& joints,
         bool allow_missing_support_surface = false);
+    GraspResult BuildTopEntryPath(
+        const std::vector<float>& start, const std::vector<float>& target,
+        std::vector<std::vector<float>>& path, std::string* detail) const;
     GraspResult BuildCollisionSafeJointPath(
         const std::vector<float>& start_joints,
         const std::vector<float>& target_joints,
@@ -428,6 +442,11 @@ private:
         std::string* detail,
         bool allow_contact_retreat = false,
         bool allow_missing_support_surface = false) const;
+    GraspResult PrepareContinuousJointStart(
+        const std::vector<float>& measured,
+        std::vector<float>& bounded,
+        std::string& detail,
+        bool allow_contact_retreat) const;
     GraspResult MoveToPoseWithIKJoints(const Pose3D& pose, float speed);
     GraspResult MoveToPoseSide(const Pose3D& pose, float speed);
     GraspResult MoveToSidePreGrasp(const Pose3D& pose, float speed);
@@ -509,7 +528,8 @@ private:
         float final_tolerance_rad,
         int completion_timeout_ms = -1,
         bool allow_contact_retreat = false,
-        std::function<bool()> settled_acceptance = {});
+        std::function<bool()> settled_acceptance = {},
+        std::function<bool()> settled_miss_recovery = {});
     GraspResult CorrectSidePose(
         const Pose3D& pose, float speed, const char* action);
     bool TakeValidatedSidePath(
@@ -522,8 +542,12 @@ private:
     GraspResult WaitMotionDone(
         int timeout_ms = -1,
         float target_tolerance_rad = 0.060f,
-        std::function<bool()> settled_acceptance = {});
-    bool VerifyPoseReached(const char* action, const Pose3D& target_pose);
+        std::function<bool()> settled_acceptance = {},
+        std::function<bool()> settled_miss_recovery = {},
+        bool stop_on_settled_miss = false);
+    bool ConfirmRetreatRecoveryHold();
+    bool VerifyPoseReached(const char* action, const Pose3D& target_pose,
+                            std::string* detail = nullptr);
     bool GetCurrentJoints(std::vector<float>& joints);
     bool NeedsCollisionAvoidance(const std::vector<float>& current_joints,
                                 const std::vector<float>& target_joints) const;

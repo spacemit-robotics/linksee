@@ -9,6 +9,9 @@
 #ifndef DEPTH_CAMERA_H
 #define DEPTH_CAMERA_H
 
+#include <optional>
+#include <vector>
+
 #include <librealsense2/rs.hpp>
 #include <opencv2/core.hpp>
 
@@ -43,6 +46,7 @@ public:
     * @return true 成功获取
     */
     bool GetFrames(cv::Mat& color_frame, cv::Mat& depth_frame) override;
+    bool TryGetPreviewFrames(cv::Mat& color, cv::Mat& depth) override;
 
     std::int64_t LastFrameId() const override { return last_frame_id_; }
 
@@ -65,6 +69,7 @@ public:
     * @brief 获取相机内参 (用于外部计算)
     */
     rs2_intrinsics GetIntrinsics() const { return intrinsics_; }
+    bool GetIntrinsics(float* fx, float* fy, float* cx, float* cy) const override;
 
     /**
     * @brief 获取深度比例因子 (depth_value * scale = 米)
@@ -72,6 +77,8 @@ public:
     float GetDepthScale() const { return depth_scale_; }
 
 private:
+    bool ConvertFrames(const rs2::frameset& frames, cv::Mat& color, cv::Mat& depth);
+    bool WaitForFreshFrames(cv::Mat& color, cv::Mat& depth);
     void StartStream(int warmup_frames);
 
     StereoCameraConfig config_;
@@ -87,6 +94,9 @@ private:
     rs2_intrinsics intrinsics_{};
     float depth_scale_ = 0.001f;  // D435i 默认 1mm
     std::int64_t last_frame_id_ = -1;
+    std::optional<std::uint64_t> last_depth_number_;
+    std::vector<unsigned char> last_depth_pixels_;
+    bool depth_recovery_attempted_ = false;
     bool initialized_ = false;
 };
 

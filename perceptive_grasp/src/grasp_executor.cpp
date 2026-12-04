@@ -10,6 +10,7 @@
 #include "motion_completion.h"
 #include "executor_device.h"
 #include "executor_kinematics.h"
+#include "manipulation/arm.h"
 
 #include <algorithm>
 #include <array>
@@ -33,6 +34,7 @@ constexpr float kSideCorrectionJointToleranceRad = 0.080f;
 constexpr float kTopGraspJointToleranceRad = 0.020f;
 constexpr float kTopLiftJointToleranceRad = 0.060f;
 constexpr float kHomeJointToleranceRad = 0.060f;
+constexpr float kMeasuredJointLimitToleranceRad = 0.05f;
 
 bool ResolveFixedJawWristYaw(float target_yaw,
                             float joint0,
@@ -171,7 +173,7 @@ bool JointsWithinLimits(const std::vector<float>& joints,
             return false;
         }
         const float value = joints[limit.joint_index];
-        if (value < limit.min_rad - tolerance_rad ||
+        if (!std::isfinite(value) || value < limit.min_rad - tolerance_rad ||
             value > limit.max_rad + tolerance_rad) {
             if (detail) {
                 *detail = "joint " + std::to_string(limit.joint_index) +
@@ -626,10 +628,36 @@ GraspResult GraspExecutor::MoveToPreGrasp(const Pose3D& pre_grasp_pose,
                 "validated top pre-grasp path is unavailable");
             return GraspResult::MOVE_FAILED;
         }
-        const float original_speed = config_.move_speed;
-        result = MoveToJointsCollisionSafe(
-            validated_top_pre_grasp_joints_);
-        config_.move_speed = original_speed;
+        if (config_.fast_cycle) {
+            std::vector<float> measured;
+            std::vector<std::vector<float>> path;
+            std::string detail;
+            if (!GetCurrentJoints(measured) || arm_feedback_moving_ ||
+                BuildTopEntryPath(measured, validated_top_pre_grasp_joints_, path, &detail) !=
+                    GraspResult::SUCCESS) {
+                RecordResult(GraspResult::MOVE_FAILED, "move_to_pre_grasp",
+                            detail.empty() ? "stationary joint feedback unavailable" : detail);
+                return GraspResult::MOVE_FAILED;
+            }
+            if (path.size() == 2) {
+                std::cout << "[Timing] stage=TOP_GRASP_PATH mode=coordinated_entry" << std::endl;
+                result = MoveToJointsCoordinated(path.front());
+                if (result != GraspResult::SUCCESS) return result;
+                // Recheck measured clearance before turning. Never substitute
+                // an isolated shoulder lift if this segment is blocked.
+                if (!GetCurrentJoints(measured) || arm_feedback_moving_ ||
+                    ValidateJointPathSafety(measured, path.back(), &detail) != GraspResult::SUCCESS) {
+                    RecordResult(GraspResult::MOVE_FAILED, "move_to_pre_grasp",
+                                detail.empty() ? "stationary joint feedback unavailable" : detail);
+                    return GraspResult::MOVE_FAILED;
+                }
+            }
+            active_motion_timeout_ms_ = EstimateJointMotionTimeoutMs(
+                measured, path.back(), config_.move_speed, 3000, 30000);
+            result = MoveToJoints(path.back());
+        } else {
+            result = MoveToJointsCollisionSafe(validated_top_pre_grasp_joints_);
+        }
     } else {
         result = MoveToSidePreGrasp(pre_grasp_pose, config_.move_speed);
         if (result == GraspResult::SUCCESS) {
@@ -829,7 +857,53 @@ GraspResult GraspExecutor::LiftFromGrasp(const Pose3D& retreat_pose,
     return CheckGripperHolding("after_lift", true);
 }
 
+bool GraspExecutor::ConfirmPlacePose(std::string& detail) {
+    if (!kin_ || !config_.verify_place_wrist_by_pose || config_.manip_driver != "so101") {
+        detail = "SO101 place pose verification is unavailable";
+        return false;
+    }
+    std::vector<float> previous;
+    for (int i = 0; i < config_.timing.arm_settle_samples; ++i) {
+        if (i > 0) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (!device_ || device_->Failed()) {
+            detail = "device unavailable or latched";
+            return false;
+        }
+        std::vector<float> measured;
+        try {
+            const auto arm = device_->ReadArm();
+            if (!arm.enabled || !arm.position_mode || arm.joint_reference_verified != true ||
+                arm.moving || arm.command_active) {
+                detail = "place feedback requires an enabled, referenced and stationary arm";
+                return false;
+            }
+            measured.assign(arm.joints_rad.begin(), arm.joints_rad.end());
+        } catch (const std::exception& error) {
+            detail = error.what();
+            return false;
+        }
+        if (!kin_->MatchesSo101PlacePose(measured, config_.place_joints,
+                                        config_.place_joint_tolerance_rad, detail)) return false;
+        for (size_t j = 0; j < previous.size(); ++j) {
+            if (std::abs(previous[j] - measured[j]) >= 0.01f) {
+                detail = "place feedback is still changing";
+                return false;
+            }
+        }
+        previous = measured;
+        std::string clearance;
+        if (ValidateJointPathSafety(measured, measured, &clearance) != GraspResult::SUCCESS) {
+            detail = clearance;
+            return false;
+        }
+    }
+    std::cout << "[Timing] stage=PLACE_POSE " << detail << std::endl;
+    return true;
+}
+
 GraspResult GraspExecutor::MoveToPlace() {
+    std::string pose_detail;
+    const auto confirm_pose = [this, &pose_detail]() { return ConfirmPlacePose(pose_detail); };
     std::vector<float> current_joints;
     const bool have_current_joints = GetCurrentJoints(current_joints) &&
         current_joints.size() >= config_.place_joints.size();
@@ -855,16 +929,15 @@ GraspResult GraspExecutor::MoveToPlace() {
         }
         std::cout << "] maximum_joint_error_rad=" << maximum_error
             << std::endl;
-        if (maximum_error <= config_.place_joint_tolerance_rad) {
+        if (!arm_feedback_moving_ && (maximum_error <= config_.place_joint_tolerance_rad ||
+            confirm_pose())) {
             std::cout << "[GraspExecutor] already at place pose: "
-                << "maximum_joint_error_rad=" << maximum_error
-                << " tolerance_rad="
-                << config_.place_joint_tolerance_rad << std::endl;
+                << (pose_detail.empty() ? "within joint tolerance" : pose_detail) << std::endl;
             std::this_thread::sleep_for(
                 std::chrono::milliseconds(config_.timing.place_settle_ms));
             RecordResult(
                 GraspResult::SUCCESS, "move_to_place",
-                "current joints already satisfy place tolerance");
+                pose_detail.empty() ? "current joints already satisfy place tolerance" : pose_detail);
             return GraspResult::SUCCESS;
         }
     } else {
@@ -873,16 +946,25 @@ GraspResult GraspExecutor::MoveToPlace() {
             << std::endl;
     }
 
+    if (DeviceCommandsLatched()) {
+        RecordResult(GraspResult::MOVE_FAILED, "move_to_place",
+            pose_detail.empty() ? diagnostics_.last_detail : pose_detail);
+        return GraspResult::MOVE_FAILED;
+    }
     GraspResult result = MoveToJointsCollisionSafe(config_.place_joints);
     if (result != GraspResult::SUCCESS) {
-        RecordResult(result, "move_to_place", "move_joints failed");
+        const std::string detail = diagnostics_.last_detail;
+        RecordResult(result, "move_to_place", detail.empty() ? "move_joints failed" : detail);
         return result;
     }
-    const GraspResult wait_result = WaitMotionDone(
-        -1, config_.place_joint_tolerance_rad);
+    pose_detail.clear();
+    const GraspResult wait_result = config_.verify_place_wrist_by_pose
+        ? WaitMotionDone(-1, config_.place_joint_tolerance_rad, confirm_pose, {}, true)
+        : WaitMotionDone(-1, config_.place_joint_tolerance_rad);
     if (wait_result != GraspResult::SUCCESS) {
         RecordResult(
-            wait_result, "move_to_place", last_motion_wait_detail_);
+            wait_result, "move_to_place", last_motion_wait_detail_ +
+            (pose_detail.empty() ? "" : "; " + pose_detail));
         return wait_result;
     }
     std::this_thread::sleep_for(
@@ -960,7 +1042,6 @@ GraspResult GraspExecutor::MoveToJoints(const std::vector<float>& joints) {
     std::string limit_detail;
     if (!JointsWithinLimits(joints, config_.joint_limits, &limit_detail)) {
         std::vector<float> current_joints;
-        constexpr float kMeasuredJointLimitToleranceRad = 0.05f;
         if (!GetCurrentJoints(current_joints) ||
             !JointCommandMovesTowardLimits(
                 current_joints, joints, config_.joint_limits,
@@ -1065,7 +1146,6 @@ GraspResult GraspExecutor::ValidateJointPathSafety(
     }
 
     std::string limit_detail;
-    constexpr float kMeasuredJointLimitToleranceRad = 0.05f;
     if (!JointsWithinLimits(
             start_joints, config_.joint_limits, &limit_detail,
             kMeasuredJointLimitToleranceRad) &&
@@ -1115,6 +1195,25 @@ GraspResult GraspExecutor::ValidateJointPathSafety(
     }
     if (detail) detail->clear();
     return GraspResult::SUCCESS;
+}
+
+GraspResult GraspExecutor::PrepareContinuousJointStart(
+    const std::vector<float>& measured,
+    std::vector<float>& bounded,
+    std::string& detail,
+    bool allow_contact_retreat) const {
+    if (!JointsWithinLimits(measured, config_.joint_limits, &detail,
+                            kMeasuredJointLimitToleranceRad)) {
+        detail = "measured start is outside joint recovery tolerance: " + detail;
+        return GraspResult::OUT_OF_RANGE;
+    }
+    bounded = measured;
+    if (!ClampJointsToLimits(bounded, config_.joint_limits)) {
+        detail = "configured joint limits are invalid";
+        return GraspResult::OUT_OF_RANGE;
+    }
+    if (bounded == measured) return GraspResult::SUCCESS;
+    return ValidateJointPathSafety(measured, bounded, &detail, allow_contact_retreat);
 }
 
 GraspResult GraspExecutor::BuildCollisionSafeJointPath(
@@ -1211,11 +1310,31 @@ GraspResult GraspExecutor::MoveToJointsCollisionSafe(
         current_joints, target_joints, config_.move_speed, 3000, 30000);
 
     for (size_t index = 0; index < path.size(); ++index) {
+        const std::string segment = "joint path segment " +
+            std::to_string(index + 1) + "/" + std::to_string(path.size()) + ": ";
+        if (index > 0) {
+            if (!GetCurrentJoints(current_joints) || arm_feedback_moving_) {
+                device_->Fail();
+                RecordResult(GraspResult::MOVE_FAILED, "move_to_joints",
+                            segment + "stationary joint feedback is unavailable");
+                return GraspResult::MOVE_FAILED;
+            }
+            const GraspResult measured_path = ValidateJointPathSafety(
+                current_joints, path[index], &detail, false, allow_missing_support_surface);
+            if (measured_path != GraspResult::SUCCESS) {
+                device_->Fail();
+                RecordResult(GraspResult::MOVE_FAILED, "move_to_joints", segment + detail);
+                return GraspResult::MOVE_FAILED;
+            }
+        }
         const GraspResult result = MoveToJoints(path[index]);
         if (result != GraspResult::SUCCESS) return result;
         if (index + 1 < path.size()) {
-            const GraspResult wait_result = WaitMotionDone();
-            if (wait_result != GraspResult::SUCCESS) return wait_result;
+            const GraspResult wait_result = WaitMotionDone(-1, 0.060f, {}, {}, true);
+            if (wait_result != GraspResult::SUCCESS) {
+                RecordResult(wait_result, "move_to_joints", segment + last_motion_wait_detail_);
+                return wait_result;
+            }
         }
     }
     return GraspResult::SUCCESS;
@@ -2466,6 +2585,25 @@ GraspResult GraspExecutor::SolveTopIKWithWristYaw(
     return GraspResult::SUCCESS;
 }
 
+// Planning, direct-entry selection and execution must agree on the transit
+// posture. A shoulder-only lift can lower the folded gripper into the floor.
+GraspResult GraspExecutor::BuildTopEntryPath(
+    const std::vector<float>& start, const std::vector<float>& target,
+    std::vector<std::vector<float>>& path, std::string* detail) const {
+    if (!config_.fast_cycle) return BuildCollisionSafeJointPath(start, target, path, detail);
+    path.clear();
+    if (ValidateJointPathSafety(start, target, detail) != GraspResult::SUCCESS) {
+        const auto lift = ValidateJointPathSafety(start, config_.observe_joints, detail);
+        if (lift != GraspResult::SUCCESS) return lift;
+        const auto sweep = ValidateJointPathSafety(config_.observe_joints, target, detail);
+        if (sweep != GraspResult::SUCCESS) return sweep;
+        path.push_back(config_.observe_joints);
+    }
+    path.push_back(target);
+    if (detail) detail->clear();
+    return GraspResult::SUCCESS;
+}
+
 GraspResult GraspExecutor::PlanTopJointPathLegacy(
     const std::vector<Pose3D>& poses,
     float grasp_yaw_rad,
@@ -2539,7 +2677,7 @@ GraspResult GraspExecutor::PlanTopJointPathLegacy(
                     }
                     std::vector<std::vector<float>> candidate_path;
                     const GraspResult path_result = index == 0
-                        ? BuildCollisionSafeJointPath(
+                        ? BuildTopEntryPath(
                             start_joints, candidate,
                             candidate_path, &candidate_rejection)
                         : ValidateJointPathSafety(
@@ -2597,7 +2735,7 @@ GraspResult GraspExecutor::PlanTopJointPathLegacy(
         std::string path_detail;
         std::vector<std::vector<float>> collision_safe_path;
         const GraspResult path_result = index == 0
-            ? BuildCollisionSafeJointPath(
+            ? BuildTopEntryPath(
                 start_joints, solved_joints,
                 collision_safe_path, &path_detail)
             : ValidateJointPathSafety(
@@ -2734,7 +2872,7 @@ GraspResult GraspExecutor::PlanTopJointPath(
                     }
                     std::vector<std::vector<float>> candidate_path;
                     const GraspResult path_result = index == 0
-                        ? BuildCollisionSafeJointPath(
+                        ? BuildTopEntryPath(
                             start_joints, candidate,
                             candidate_path, &candidate_rejection)
                         : ValidateJointPathSafety(
@@ -2807,7 +2945,7 @@ GraspResult GraspExecutor::PlanTopJointPath(
         std::string path_detail;
         std::vector<std::vector<float>> collision_safe_path;
         const GraspResult path_result = index == 0
-            ? BuildCollisionSafeJointPath(
+            ? BuildTopEntryPath(
                 start_joints, solved_joints,
                 collision_safe_path, &path_detail)
             : ValidateJointPathSafety(
@@ -2825,6 +2963,14 @@ GraspResult GraspExecutor::PlanTopJointPath(
     }
     if (detail) detail->clear();
     return GraspResult::SUCCESS;
+}
+
+bool GraspExecutor::ConfirmRetreatRecoveryHold() {
+    if (!device_ || !arm_path_safety_ || !device_->Hold()) return false;
+    std::vector<float> actual_joints;
+    return GetCurrentJoints(actual_joints) && !arm_feedback_moving_ &&
+        arm_path_safety_->CheckConfiguration(
+            actual_joints, support_plane_, config_.support_surface_clearance_m).safe;
 }
 
 GraspResult GraspExecutor::MoveAlongValidatedTopPath(
@@ -2888,36 +3034,49 @@ GraspResult GraspExecutor::MoveAlongValidatedTopPath(
         }
     }
 
+    // SO101 position feedback is quantized. Allow one encoder tick only at
+    // the loaded top retreat, which still requires measured pose and clearance.
+    constexpr float kSo101EncoderTickRad = static_cast<float>(2.0 * M_PI / 4095.0);
+    const float settle_tolerance_rad = final_tolerance_rad +
+        ((allow_contact_retreat && config_.manip_driver == "so101") ? kSo101EncoderTickRad : 0.0f);
+    std::function<bool()> settled_miss_recovery;
+    if (allow_contact_retreat) {
+        settled_miss_recovery = [this]() { return ConfirmRetreatRecoveryHold(); };
+    }
     const GraspResult move_result = ExecuteContinuousJointPath(
-        execution_path, speed, speed, final_tolerance_rad, -1,
+        execution_path, speed, speed, settle_tolerance_rad, -1,
         allow_contact_retreat,
         [this, action, target_pose]() {
             return VerifyPoseReached(action, target_pose);
-        });
+        }, std::move(settled_miss_recovery));
     if (move_result != GraspResult::SUCCESS) {
-        if (move_result == GraspResult::TIMEOUT &&
-            VerifyPoseReached(action, target_pose)) {
-            std::cout << "[GraspExecutor] " << action
-                    << " accepted from measured pose despite joint "
-                        "settling timeout"
-                    << std::endl;
-        } else {
-            std::string detail =
-                "validated Cartesian path execution failed";
-            if (!last_motion_wait_detail_.empty()) {
-                detail += "; " + last_motion_wait_detail_;
-            }
-            RecordResult(
-                move_result, action, detail);
-            return move_result;
+        std::string detail = "validated Cartesian path execution failed";
+        if (!last_motion_wait_detail_.empty()) {
+            detail += "; " + last_motion_wait_detail_;
         }
-    } else if (!VerifyPoseReached(action, target_pose)) {
-        std::string detail =
-            "linear target pose was not reached";
-        RecordResult(
-            GraspResult::MOVE_FAILED, action,
-            detail);
+        RecordResult(move_result, action, detail);
+        return move_result;
+    }
+    std::string pose_detail;
+    if (!VerifyPoseReached(action, target_pose, &pose_detail)) {
+        if (allow_contact_retreat && !ConfirmRetreatRecoveryHold()) device_->Fail();
+        RecordResult(GraspResult::MOVE_FAILED, action, pose_detail);
         return GraspResult::MOVE_FAILED;
+    }
+    if (allow_contact_retreat) {
+        std::vector<float> actual_joints;
+        if (!GetCurrentJoints(actual_joints)) {
+            RecordResult(GraspResult::MOVE_FAILED, action, "retreat clearance feedback unavailable");
+            return GraspResult::MOVE_FAILED;
+        }
+        const ArmPathSafetyResult actual_safety = arm_path_safety_->CheckConfiguration(
+            actual_joints, support_plane_, config_.support_surface_clearance_m);
+        if (!actual_safety.safe) {
+            device_->Fail();
+            RecordResult(GraspResult::OUT_OF_RANGE, action,
+                        "measured contact retreat lacks normal clearance: " + actual_safety.detail);
+            return GraspResult::OUT_OF_RANGE;
+        }
     }
     validated_top_path_index_ = target_index + 1;
     RecordResult(GraspResult::SUCCESS, action);

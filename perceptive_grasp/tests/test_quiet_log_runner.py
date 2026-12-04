@@ -8,12 +8,15 @@
 
 import importlib.util
 import inspect
+import json
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from urllib.error import HTTPError
+from urllib.request import urlopen
 from unittest import mock
 
 
@@ -65,6 +68,8 @@ class QuietLogRunnerTest(unittest.TestCase):
         self.assertTrue(MODULE.should_keep_line(
             "[Pipeline] Failed to init stereo camera backend: unavailable\n"))
         self.assertTrue(MODULE.should_keep_line(
+            "[Pipeline] Failed to init executor: SO101 motor 1 did not reply\n"))
+        self.assertTrue(MODULE.should_keep_line(
             "[StereoCamera] camera.type=remote_mujoco requested, but disabled\n"))
         self.assertTrue(MODULE.should_keep_line(
             "[MockDetector] Running in dummy mode (no detection)\n"))
@@ -75,9 +80,11 @@ class QuietLogRunnerTest(unittest.TestCase):
         self.assertTrue(MODULE.should_keep_line(
             "Error loading config: unsupported camera.type: remote_mujoco\n"))
         self.assertTrue(MODULE.should_keep_line(
+            "Error: --camera-preview is a camera-only mode.\n"))
+        self.assertTrue(MODULE.should_keep_line(
             "Failed to start ./perceptive_grasp_core: permission denied\n"))
         self.assertTrue(MODULE.should_keep_line(
-            "Mode: torque untouched (arm stays as found)\n"))
+            "Mode: startup torque enable skipped (motion still allowed unless plan-only)\n"))
         self.assertTrue(MODULE.should_keep_line(
             "Mode: plan-only (no motion commands)\n"))
 
@@ -112,6 +119,48 @@ class QuietLogRunnerTest(unittest.TestCase):
             "--binary", "/tmp/perceptive_grasp_core", "--help",
         ])
         self.assertFalse(debug_mode)
+
+    def test_camera_view_flags_do_not_reach_the_core(self):
+        args, address = MODULE._parse_camera_view([
+            "--config", "hardware.yaml", "--live-view",
+            "--view-host", "192.0.2.1", "--view-port", "9000",
+        ])
+        self.assertEqual(args, ["--config", "hardware.yaml"])
+        self.assertEqual(address, ("192.0.2.1", 9000))
+        args, address = MODULE._parse_camera_view(["--camera-preview"])
+        self.assertEqual(args, ["--camera-preview"])
+        self.assertEqual(address, ("127.0.0.1", 8765))
+        args, _ = MODULE._parse_camera_view(["--camera-preview", "--target", "banana"])
+        self.assertEqual(args, ["--camera-preview", "--target", "banana"])
+
+    def test_camera_view_serves_the_live_pair_and_separate_plan(self):
+        spec = importlib.util.spec_from_file_location(
+            "camera_view_server", SCRIPT.with_name("camera_view_server.py"))
+        server = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(server)
+        with server.serve_camera_view("127.0.0.1", 0) as (directory, port):
+            url = f"http://127.0.0.1:{port}"
+            with urlopen(url + "/status", timeout=2) as response:
+                self.assertEqual(json.load(response), {
+                    "has_frame": False, "fresh": False, "plan_version": "",
+                })
+            with self.assertRaises(HTTPError) as missing:
+                urlopen(url + "/plan.jpg", timeout=2)
+            self.assertEqual(missing.exception.code, 404)
+
+            Path(directory, "live.jpg").write_bytes(b"live pair")
+            Path(directory, "plan.jpg").write_bytes(b"grasp snapshot")
+            with urlopen(url + "/stream", timeout=2) as response:
+                self.assertIn("multipart/x-mixed-replace", response.headers["Content-Type"])
+                self.assertEqual(response.readline(), b"--frame\r\n")
+                self.assertEqual(response.readline(), b"Content-Type: image/jpeg\r\n")
+                self.assertEqual(response.readline(), b"Content-Length: 9\r\n")
+                self.assertEqual(response.readline(), b"\r\n")
+                self.assertEqual(response.read(9), b"live pair")
+            with urlopen(url + "/plan.jpg", timeout=2) as response:
+                self.assertEqual(response.read(), b"grasp snapshot")
+            with urlopen(url + "/status", timeout=2) as response:
+                self.assertTrue(json.load(response)["plan_version"])
 
     def test_simulation_server_uses_sibling_binary(self):
         with mock.patch.object(
