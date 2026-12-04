@@ -27,10 +27,10 @@ python3 -c "import spacemit_audio, spacemit_vad, spacemit_asr, spacemit_tts"
 cd ~/spacemit_robot/application/ros2/linksee/perceptive_grasp
 source ~/spacemit_robot/build/envsetup.sh
 source ~/.venv-grasp/bin/activate
-python3 scripts/check_runtime_env.py --config config/grasp_pipeline.yaml
+python3 scripts/check_runtime_env.py --config calibration/config/grasp_pipeline_mobile_pickup.yaml
 ```
 
-把检查结果中的设备编号写入 `config/grasp_pipeline.yaml`：
+把检查结果中的设备编号写入 `calibration/config/grasp_pipeline_mobile_pickup.yaml`：
 
 ```yaml
 voice:
@@ -70,7 +70,7 @@ voice:
 
 ## 3. 选择 ASR 后端
 
-真机配置默认 SenseVoice，远程仿真配置默认 Qwen3-ASR。要用 Qwen3-ASR，先按[方案依赖](sdk_dependencies.md#72-准备-qwen3-asr)安装运行程序并准备模型：
+真机配置默认 SenseVoice，远程仿真配置默认 Qwen3-ASR。要用 Qwen3-ASR，先按[方案依赖](sdk_dependencies.md#72-qwen3-asr)安装运行程序并准备模型：
 
 ```yaml
 voice:
@@ -96,12 +96,12 @@ voice:
 "$PREFIX/bin/perceptive_grasp" \
   --voice-control \
   --asr-backend sensevoice \
-  --config config/grasp_pipeline.yaml
+  --config calibration/config/grasp_pipeline_mobile_pickup.yaml
 ```
 
 ## 4. 配置语音命令
 
-在 `config/grasp_pipeline.yaml` 的 `voice` 块中维护命令词和目标别名：`trigger_words` 触发抓取（“抓”“拿”），`cancel_words` 停止当前任务（“停止”“取消”），`home_words` 归位并退出（“结束”“回家”），`target_aliases` 把 ASR 文本映射为检测类别名（“香蕉” → `banana`）。
+在 `calibration/config/grasp_pipeline_mobile_pickup.yaml` 的 `voice` 块中维护命令词和目标别名：`trigger_words` 触发抓取（“抓”“拿”），`cancel_words` 停止当前任务（“停止”“取消”），`home_words` 归位并退出（“结束”“回家”），`target_aliases` 把 ASR 文本映射为检测类别名（“香蕉” → `banana`）。
 
 `target_aliases` 的值必须与检测模型类别名一致。完整字段和默认命令词见[抓取配置](grasp_config.md#6-配置语音交互)。
 
@@ -115,7 +115,7 @@ source ~/spacemit_robot/build/envsetup.sh
 source ~/.venv-grasp/bin/activate
 "$PREFIX/bin/perceptive_grasp" \
   --voice-control \
-  --config config/grasp_pipeline.yaml
+  --config calibration/config/grasp_pipeline_mobile_pickup.yaml
 ```
 
 语音桥以 `--voice-stdin --status-stdout` 启动抓取进程，pipeline 就绪后启动 TTS 和 ASR。看到以下日志即可发命令：
@@ -148,7 +148,7 @@ source ~/.venv-grasp/bin/activate
 cd ~/spacemit_robot/application/ros2/linksee/perceptive_grasp
 source ~/spacemit_robot/build/envsetup.sh
 "$PREFIX/bin/perceptive_grasp" \
-  --config config/grasp_pipeline.yaml \
+  --config calibration/config/grasp_pipeline_mobile_pickup.yaml \
   --voice-stdin \
   --status-stdout
 ```

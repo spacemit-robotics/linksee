@@ -5,7 +5,7 @@
 
 ## 深度视觉抓取
 
-[感知抓取应用](perceptive_grasp/README.md)支持 SO101、RGB-D 相机和差速底盘联动，也可使用 MuJoCo 仿真。固定相机可直接使用手眼外参。安装俯仰云台后，按[标定指南](perceptive_grasp/docs/hand_eye_calibration.md)拟合转轴，运行时根据实测角度更新外参。
+[感知抓取应用](perceptive_grasp/README.md)通过云台搜索目标、底盘靠近、SO101 抓放，也支持 MuJoCo 仿真。首次使用请先完成[机械臂、手眼和云台标定](perceptive_grasp/docs/hand_eye_calibration.md)。
 
 [移动抓取操作台](perceptive_grasp/README.md#移动抓取操作台)可查看彩色图、深度和抓取截面，执行抓放、点动关节、开合夹爪、控制底盘和恢复设备。
 

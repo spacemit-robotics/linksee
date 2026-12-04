@@ -2,7 +2,8 @@
 
 本文说明以下配置的字段、示例值和约束：
 
-- [`grasp_pipeline.yaml`](../config/grasp_pipeline.yaml)：Linksee 真机。
+- [`grasp_pipeline.yaml`](../config/grasp_pipeline.yaml)：Linksee 首次标定模板。
+- `calibration/config/grasp_pipeline_mobile_pickup.yaml`：标定后生成的真机运行配置，操作台与命令行共用。
 - [`grasp_pipeline_manipulation_mujoco.yaml`](../config/grasp_pipeline_manipulation_mujoco.yaml)：PC 或 K3 的本机仿真 pipeline 与服务。
 - [`grasp_pipeline_manipulation_remote.yaml`](../config/grasp_pipeline_manipulation_remote.yaml)：共享仿真的本机或远程客户端。
 
@@ -125,6 +126,8 @@ MuJoCo 配置还支持以下合成场景字段：
 | `score` | 范围 `(0, 1]`，默认 `0.99` |
 
 ## 2. 配置手眼标定结果
+
+Linksee 按[标定指南](hand_eye_calibration.md)生成参考外参和转轴模型。运行时通过 `camera.pitch_calibration` 加载模型，按实测俯仰位置更新外参。以下数值仅说明字段格式，不要替换现场标定结果。
 
 ```yaml
 calibration:
