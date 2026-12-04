@@ -955,6 +955,7 @@ install(PROGRAMS scripts/run_perceptive_grasp.py
     RENAME perceptive_grasp)
 install(FILES scripts/camera_view_server.py scripts/operator_console.html DESTINATION bin)
 install(PROGRAMS scripts/operator_console.py DESTINATION bin RENAME linksee-console)
+install(PROGRAMS scripts/console_service.sh DESTINATION bin RENAME linksee-console-service)
 install(PROGRAMS scripts/linksee-calibrate DESTINATION bin)
 configure_file(scripts/camera_pitch.py linksee-camera-pitch COPYONLY)
 install(PROGRAMS scripts/camera_pitch.py DESTINATION bin RENAME linksee-camera-pitch)
